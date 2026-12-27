@@ -270,6 +270,19 @@ def parse_vision(raw: Any) -> bool:
     raise ModelsError("Vision must be on or off")
 
 
+def parse_safe_mode(raw: Any) -> bool:
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)) and raw in (0, 1):
+        return bool(int(raw))
+    text = str(raw or "").strip().lower()
+    if text in {"1", "true", "on", "yes", "enable", "enabled"}:
+        return True
+    if text in {"0", "false", "off", "no", "disable", "disabled"}:
+        return False
+    raise ModelsError("Safe Mode must be on or off")
+
+
 def normalize_alias(raw: str) -> str:
     alias = str(raw or "").strip().lower()
     if alias.endswith(".yml"):
@@ -884,6 +897,7 @@ def _profile_map(profiles_dir: Path, models_dir: Path | None = None) -> dict[str
                 model_cfg.get("cache_size") or model_cfg.get("max_seq_len")
             ),
             "vision": bool(model_cfg.get("vision")) if "vision" in model_cfg else None,
+            "safe_mode": data.get("safe_mode") is True,
         }
         mapping[alias.lower()] = entry
         if folder:
@@ -934,6 +948,7 @@ def library_llms(paths: ModelPaths | None = None, loaded: str | None = None) -> 
                 "local_profile": bool(entry.get("local")),
                 "max_seq_len": entry.get("max_seq_len"),
                 "vision": entry.get("vision"),
+                "safe_mode": bool(entry.get("safe_mode")),
             }
         )
     return rows
@@ -1874,6 +1889,55 @@ def set_profile_vision(body: dict, paths: ModelPaths | None = None) -> dict:
         "alias": existing,
         "folder": folder,
         "vision": enabled,
+        "loaded": bool(loaded_name and loaded_name == folder),
+    }
+
+
+def set_profile_safe_mode(body: dict, paths: ModelPaths | None = None) -> dict:
+    p = paths or default_paths()
+    folder = str((body or {}).get("folder") or (body or {}).get("id") or "").strip()
+    current = str((body or {}).get("profile") or "").strip()
+    enabled = parse_safe_mode((body or {}).get("safe_mode"))
+    if folder:
+        folder = sanitize_folder_name(folder)
+    elif current:
+        entry = _profile_map(p.profiles_dir, models_dir=p.models_dir).get(current.lower()) or {}
+        folder = str(entry.get("folder") or "")
+        if not folder:
+            raise ModelsError(f"Unknown profile {current!r}", 404)
+    else:
+        raise ModelsError("folder or profile is required")
+
+    dest_folder = (p.models_dir / folder).resolve()
+    models_root = p.models_dir.resolve()
+    if dest_folder != models_root and models_root not in dest_folder.parents:
+        raise ModelsError("Path is outside the models directory")
+    if not dest_folder.is_dir():
+        raise ModelsError(f"{folder} is not installed", 404)
+
+    existing = profile_alias_for_folder(folder, p) or maybe_write_hf_profile(folder, paths=p)
+    if not existing:
+        raise ModelsError("Could not create a profile for this model", 500)
+    src = p.profiles_dir / f"{existing}.yml"
+    data = _load_profile_yaml(src) if src.is_file() else {}
+    if not data:
+        data = profile_defaults_from_config(dest_folder)
+        data["local"] = True
+    model_cfg = data.get("model")
+    if not isinstance(model_cfg, dict):
+        model_cfg = {}
+        data["model"] = model_cfg
+    if folder:
+        model_cfg.setdefault("model_name", folder)
+    data["safe_mode"] = enabled
+    _write_profile_yaml(src, data)
+    _reset_profile_map_cache()
+    loaded_name = None if paths is not None else _loaded_folder()
+    return {
+        "ok": True,
+        "alias": existing,
+        "folder": folder,
+        "safe_mode": enabled,
         "loaded": bool(loaded_name and loaded_name == folder),
     }
 

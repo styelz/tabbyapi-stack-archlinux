@@ -27,6 +27,7 @@ _HOP = {
 _CLIENTS: dict[str, httpx.AsyncClient] = {}
 _DEFAULT_CLIENT: Optional[httpx.AsyncClient] = None
 GENERATE_ONLY_HEADER = "x-tabby-generate-only"
+CODE_READONLY_HEADER = "x-tabby-code-readonly"
 
 
 def get_client(base: Optional[str] = None) -> httpx.AsyncClient:
@@ -90,6 +91,7 @@ async def forward(
     path: Optional[str] = None,
     body: Optional[bytes] = None,
     client: Optional[httpx.AsyncClient] = None,
+    extra_headers: Optional[dict[str, str]] = None,
 ) -> Response:
     """Replay the request at the backend, swapping in the internal key."""
     http = client or get_client()
@@ -97,7 +99,7 @@ async def forward(
     if request.url.query:
         target = f"{target}?{request.url.query}"
     payload = body if body is not None else await request.body()
-    headers = _outgoing_headers(request)
+    headers = _outgoing_headers(request, extra_headers)
     req = http.build_request(
         request.method,
         target,
@@ -212,6 +214,8 @@ async def forward_llm_chat(
     *,
     request: Optional[Request] = None,
     forward_fn: Optional[Callable[..., Any]] = None,
+    generate_only: bool = False,
+    allow_readonly: bool = False,
 ) -> Response:
     """POST /v1/chat/completions at Tabby, or llama-server when GGUF is loaded."""
     import json
@@ -219,25 +223,47 @@ async def forward_llm_chat(
     from sidecar.llama_adapter import adapt_chat_payload
 
     llama, llama_client = llm_forward_client()
-    body = adapt_chat_payload(payload) if llama else dict(payload or {})
+    body = (
+        adapt_chat_payload(payload, allow_readonly=allow_readonly)
+        if llama
+        else dict(payload or {})
+    )
     raw = json.dumps(body).encode("utf-8")
     client = llama_client if llama else None
+    extra = None
+    if generate_only and not llama:
+        extra = {GENERATE_ONLY_HEADER: "1"}
+        if allow_readonly:
+            extra[CODE_READONLY_HEADER] = "1"
     if _is_http_request(request):
         send = forward_fn or forward
-        result = await send(
-            request,
-            path="/v1/chat/completions",
-            body=raw,
-            client=client,
-        )
+        send_kwargs = {
+            "path": "/v1/chat/completions",
+            "body": raw,
+            "client": client,
+        }
+        if extra and send is forward:
+            send_kwargs["extra_headers"] = extra
+        result = await send(request, **send_kwargs)
     else:
-        result = await forward_chat(raw, client=client)
+        chat_kwargs = {"client": client}
+        if generate_only and not llama:
+            chat_kwargs["generate_only"] = True
+            if allow_readonly:
+                chat_kwargs["allow_readonly"] = True
+        result = await forward_chat(raw, **chat_kwargs)
     if llama and isinstance(result, StreamingResponse):
         return _rewrite_llama_stream(result)
     return result
 
 
-async def forward_chat(body: bytes, *, client: Optional[httpx.AsyncClient] = None) -> Response:
+async def forward_chat(
+    body: bytes,
+    *,
+    client: Optional[httpx.AsyncClient] = None,
+    generate_only: bool = False,
+    allow_readonly: bool = False,
+) -> Response:
     """POST /v1/chat/completions at Tabby. Console jobs have no inbound FastAPI Request."""
     http = client or get_client()
     key = ensure_backend_key()
@@ -247,6 +273,10 @@ async def forward_chat(body: bytes, *, client: Optional[httpx.AsyncClient] = Non
         "content-type": "application/json",
         "accept": "text/event-stream",
     }
+    if generate_only:
+        headers[GENERATE_ONLY_HEADER] = "1"
+        if allow_readonly:
+            headers[CODE_READONLY_HEADER] = "1"
     req = http.build_request(
         "POST",
         "/v1/chat/completions",
@@ -302,6 +332,12 @@ async def generate_chat(
             client = llama_client
     http = client or get_client()
     body = adapt_chat_payload(payload) if llama else dict(payload or {})
+    try:
+        from common.safe_mode import apply_safe_mode_payload
+
+        body = apply_safe_mode_payload(body)
+    except Exception:
+        pass
     body["stream"] = False
     response = await http.post(
         "/v1/chat/completions",
@@ -313,7 +349,14 @@ async def generate_chat(
     if not isinstance(data, dict):
         raise RuntimeError("Backend chat completion returned a non-object.")
     if llama:
-        return cut_completion_stops(data)
+        data = cut_completion_stops(data)
+    try:
+        from common.safe_mode import safe_mode_on, strip_tool_calls_from_payload
+
+        if safe_mode_on():
+            data = strip_tool_calls_from_payload(data)
+    except Exception:
+        pass
     return data
 
 
@@ -332,6 +375,12 @@ async def generate_chat_stream(
             client = llama_client
     http = client or get_client()
     body = adapt_chat_payload(payload) if llama else dict(payload or {})
+    try:
+        from common.safe_mode import apply_safe_mode_payload
+
+        body = apply_safe_mode_payload(body)
+    except Exception:
+        pass
     body["stream"] = True
     req = http.build_request(
         "POST",
@@ -346,6 +395,13 @@ async def generate_chat_stream(
         async for line in backend.aiter_lines():
             if llama and line.startswith("data:"):
                 line, in_think = rewrite_sse_line(line, in_think=in_think, state=state)
+            try:
+                from common.safe_mode import safe_mode_on, strip_sse_json_line
+
+                if safe_mode_on() and str(line).startswith("data:"):
+                    line = strip_sse_json_line(line)
+            except Exception:
+                pass
             yield line
     finally:
         await backend.aclose()

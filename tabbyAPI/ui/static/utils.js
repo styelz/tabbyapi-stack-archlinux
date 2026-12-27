@@ -1718,6 +1718,11 @@
     return Boolean(profile && map[profile]);
   }
 
+  function safeModeStatus(data) {
+    const status = data || window.TabbyUI.lastGpuStatus || {};
+    return status.safe_mode === true;
+  }
+
   function codingFamilyStatus(data) {
     const status = data || window.TabbyUI.lastGpuStatus || {};
     if (thinkingOnlyStatus(status)) return false;
@@ -1771,6 +1776,25 @@
         pretty +
         " cannot write Code files.\n" +
         "Switch to qwen or gemma to edit the project.",
+      ok: "OK",
+    });
+  }
+
+  function alertSafeModeAgent(data, detail) {
+    const status = data || window.TabbyUI.lastGpuStatus || {};
+    const profile = String(status.profile || "").trim();
+    const pretty = profilePrettyName(profile, status) || profile || "This model";
+    const fromServer = detail && typeof detail === "object" ? String(detail.message || "").trim() : "";
+    return alertModal({
+      title: "Safe Mode ON",
+      text:
+        fromServer ||
+        (
+          pretty +
+          " has Safe Mode on. Chat is text-only. " +
+          "Model-initiated tools and Code Agent actions are disabled. " +
+          "Ask and Plan can still read the project."
+        ),
       ok: "OK",
     });
   }
@@ -2425,11 +2449,13 @@
     showContextMenu,
     alertModal,
     thinkingOnlyStatus,
+    safeModeStatus,
     codingFamilyStatus,
     codeWriteBlockKind,
     modelVisionOff,
     alertVisionOffImage,
     alertThinkingOnlyWrite,
+    alertSafeModeAgent,
     confirmModal,
     promptModal,
     progressModal,

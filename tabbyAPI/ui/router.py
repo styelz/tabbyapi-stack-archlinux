@@ -534,6 +534,20 @@ async def ui_models_vision(request: Request, _admin: str = Depends(require_ui_ad
         _models_http(exc)
 
 
+@router.post("/models/safe_mode", include_in_schema=False)
+async def ui_models_safe_mode(request: Request, _admin: str = Depends(require_ui_admin)):
+    from ui.models import ModelsError, set_profile_safe_mode
+
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    try:
+        return await asyncio.to_thread(set_profile_safe_mode, body)
+    except ModelsError as exc:
+        _models_http(exc)
+
+
 @router.post("/models/alias", include_in_schema=False)
 async def ui_models_alias(request: Request, _admin: str = Depends(require_ui_admin)):
     from ui.models import ModelsError, set_profile_alias
@@ -1041,6 +1055,11 @@ async def ui_workspace_tool(chat_id: str, request: Request, _user: str = Depends
     agent = normalize_agent(body.get("agent"))
     user_text = str(body.get("user_text") or "")
     history_run = str(body.get("history_run") or "")
+    from common.phrase_switch import profile_safe_mode
+    from common.safe_mode import SAFE_MODE_AGENT_DETAIL, safe_mode_blocks_tool
+
+    if profile_safe_mode() and safe_mode_blocks_tool(name):
+        raise HTTPException(409, SAFE_MODE_AGENT_DETAIL)
     try:
         label, result, change = execute_tool(
             _user,

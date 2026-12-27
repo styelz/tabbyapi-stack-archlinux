@@ -130,8 +130,16 @@ async def chat_completion_request(
     api_base = public_api_base(request)
     materialize_pasted_images(data)
     if (request.headers.get("x-tabby-generate-only") or "").strip() == "1":
+        from common.safe_mode import (
+            apply_safe_mode_request,
+            code_ui_readonly_request,
+            wrap_safe_mode_result,
+        )
+
+        keep_readonly = code_ui_readonly_request(request)
+        apply_safe_mode_request(data, allow_readonly=keep_readonly)
         disconnect_handler = DisconnectHandler(request, "/v1/chat/completions")
-        return await run_chat_completion_turn(
+        result = await run_chat_completion_turn(
             request,
             data,
             disconnect_handler,
@@ -139,9 +147,13 @@ async def chat_completion_request(
             source_image=latest_turn_image(data),
             generate_only=True,
         )
+        return wrap_safe_mode_result(result, allow_readonly=keep_readonly)
     early = handle_if_requested(data, api_base=api_base, defer_switch=True)
     if early is not None:
         return early
+    from common.safe_mode import apply_safe_mode_request
+
+    apply_safe_mode_request(data, allow_readonly=False)
     switching = is_restart_request(data) or bool(requested_profile(data))
     if not switching:
         inject_clipboard_save_hint(data, api_base=api_base)

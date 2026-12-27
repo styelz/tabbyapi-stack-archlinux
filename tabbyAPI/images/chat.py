@@ -1157,6 +1157,10 @@ def _profile_writes_files() -> bool:
 
     if profile_is_thinking_only():
         return False
+    from common.phrase_switch import profile_safe_mode
+
+    if profile_safe_mode():
+        return False
     if container_parses_tools():
         return True
     return profile_parses_tools()
@@ -1212,6 +1216,10 @@ def _parse_code_stream_payload(text: str):
 
 def _apply_workspace_writes(job, code_response) -> int:
     """Land Write/StrReplace bodies now so a dropped browser follow-up still counts."""
+    from common.phrase_switch import profile_safe_mode
+
+    if profile_safe_mode():
+        return 0
     owner, chat_id = _job_workspace_ids(job)
     if not owner or not chat_id:
         return 0
@@ -1588,6 +1596,10 @@ async def _write_site_code_via_backend(data: ChatCompletionRequest):
 
 async def _write_site_code(data: ChatCompletionRequest, disconnect_handler):
     """One coding completion while the LLM is still loaded. None if it cannot run."""
+    from common.phrase_switch import profile_safe_mode
+
+    if profile_safe_mode():
+        return None
     from common import model
     from common.assistant_text import strip_response_apologies
     from common.networking import DisconnectHandler, generation_request

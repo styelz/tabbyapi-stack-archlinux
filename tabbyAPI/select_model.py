@@ -33,7 +33,7 @@ def available_profiles() -> list[str]:
     )
 
 
-PROFILE_META_KEYS = frozenset({"pretty", "local", "thinking_only"})
+PROFILE_META_KEYS = frozenset({"pretty", "local", "thinking_only", "safe_mode"})
 LLAMACPP_BACKENDS = frozenset({"llamacpp", "llama.cpp", "llama", "gguf"})
 EXL2_BACKENDS = frozenset({"exllamav2", "exl2"})
 EXL3_BACKENDS = frozenset({"exllamav3", "exl3"})

@@ -269,6 +269,7 @@ function mountModels(root) {
         loaded: Boolean(llm && llm.loaded),
         max_seq_len: llm && llm.max_seq_len,
         vision: llm && llm.vision,
+        safe_mode: llm && llm.safe_mode,
         dests: (pick.items || []).map((item) => item.dest).filter(Boolean),
         size_bytes: Number((llm && llm.size_bytes) || pick.size_bytes || 0),
         disk_gib: pick.disk_gib,
@@ -343,11 +344,31 @@ function mountModels(root) {
     </div>`;
   }
 
+  function safeModeField(row) {
+    if (row.kind !== "llm" || !row.installed || row.partial) return "";
+    const on = row.safe_mode === true;
+    const value = on ? "on" : "off";
+    const opts = [
+      ["off", "Off"],
+      ["on", "On"],
+    ]
+      .map(([item, label]) => {
+        const picked = item === value ? " selected" : "";
+        return `<option value="${item}"${picked}>${label}</option>`;
+      })
+      .join("");
+    return `<div class="models-ctx">
+      <span>Safe Mode</span>
+      <select autocomplete="off" aria-label="Safe Mode for this model" title="Chat only for this model. Model-initiated tools and Code Agent are disabled." data-safe-mode-folder="${TabbyUI.escapeHtml(row.folder || row.id)}" data-safe-mode-profile="${TabbyUI.escapeHtml(row.profile || "")}" data-safe-mode-current="${value}">${opts}</select>
+    </div>`;
+  }
+
   function modelPrefs(row) {
     const ctx = contextField(row);
     const vis = visionField(row);
-    if (!ctx && !vis) return "";
-    return `<div class="models-prefs">${ctx}${vis}</div>`;
+    const safe = safeModeField(row);
+    if (!ctx && !vis && !safe) return "";
+    return `<div class="models-prefs">${ctx}${vis}${safe}</div>`;
   }
 
   function actionSlot(html) {
@@ -724,6 +745,30 @@ function mountModels(root) {
     }
   }
 
+  async function saveSafeMode(input) {
+    const folder = input.getAttribute("data-safe-mode-folder") || "";
+    const profile = input.getAttribute("data-safe-mode-profile") || "";
+    const next = String(input.value || "").trim();
+    const current = String(input.getAttribute("data-safe-mode-current") || "").trim();
+    if (!folder || !next || next === current) return;
+    input.disabled = true;
+    try {
+      const data = await TabbyUI.api("models/safe_mode", {
+        method: "POST",
+        body: { folder, profile, safe_mode: next === "on" },
+      });
+      const saved = data && data.safe_mode === true ? "on" : "off";
+      input.value = saved;
+      input.setAttribute("data-safe-mode-current", saved);
+      if (data && data.profile) input.setAttribute("data-safe-mode-profile", data.profile);
+      else if (data && data.alias) input.setAttribute("data-safe-mode-profile", data.alias);
+      const label = saved === "on" ? "on" : "off";
+      showOk(`Safe Mode ${label}.`);
+    } finally {
+      input.disabled = false;
+    }
+  }
+
   libBody.addEventListener("change", async (event) => {
     const vision = event.target.closest("[data-vision-folder]");
     if (vision) {
@@ -731,6 +776,16 @@ function mountModels(root) {
         await saveVision(vision);
       } catch (exc) {
         vision.value = vision.getAttribute("data-vision-current") || "off";
+        showError(exc.message || String(exc));
+      }
+      return;
+    }
+    const safeMode = event.target.closest("[data-safe-mode-folder]");
+    if (safeMode) {
+      try {
+        await saveSafeMode(safeMode);
+      } catch (exc) {
+        safeMode.value = safeMode.getAttribute("data-safe-mode-current") || "off";
         showError(exc.message || String(exc));
       }
       return;
@@ -746,7 +801,7 @@ function mountModels(root) {
   });
 
   libBody.addEventListener("keydown", (event) => {
-    const input = event.target.closest("[data-ctx-folder], [data-vision-folder]");
+    const input = event.target.closest("[data-ctx-folder], [data-vision-folder], [data-safe-mode-folder]");
     if (!input) return;
     if (event.key === "Enter") {
       event.preventDefault();

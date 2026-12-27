@@ -52,6 +52,7 @@ function mountChat(root) {
             <button type="button" class="chat-mode-btn is-active" data-mode="chat">Chat</button>
             <button type="button" class="chat-mode-btn" data-mode="code">Code</button>
           </div>
+          <span class="chat-safe-mode-badge" id="chat-safe-mode" hidden role="status">Safe Mode ON</span>
           <div class="chat-more">
             <button class="btn ghost" type="button" id="chat-more" aria-haspopup="true" aria-expanded="false">More</button>
             <div class="chat-more-menu" id="chat-more-menu" hidden>
@@ -219,6 +220,10 @@ function mountChat(root) {
             <span class="chat-comfy-hint-mark" id="chat-code-write-mark">Code</span>
             <span class="chat-comfy-hint-text" id="chat-code-write-text">This model cannot write Code files. Switch to qwen or gemma to edit the project.</span>
             <button class="btn primary" type="button" id="chat-code-write-qwen">Switch to qwen</button>
+          </div>
+          <div class="chat-comfy-hint chat-safe-mode-hint" id="chat-safe-mode-hint" hidden>
+            <span class="chat-comfy-hint-mark">Safe Mode ON</span>
+            <span class="chat-comfy-hint-text" id="chat-safe-mode-text">Chat is text-only. Model-initiated tools and Code Agent actions are disabled.</span>
           </div>
           <div class="changes-summary" id="chat-changes-summary" hidden></div>
           <div class="chat-run" id="chat-run" hidden>
@@ -411,6 +416,8 @@ function mountChat(root) {
   const codeWriteMark = root.querySelector("#chat-code-write-mark");
   const codeWriteText = root.querySelector("#chat-code-write-text");
   const codeWriteQwenBtn = root.querySelector("#chat-code-write-qwen");
+  const safeModeBadge = root.querySelector("#chat-safe-mode");
+  const safeModeHint = root.querySelector("#chat-safe-mode-hint");
   const changesSummaryEl = root.querySelector("#chat-changes-summary");
   const runBar = root.querySelector("#chat-run");
   const runLabel = root.querySelector("#chat-run-label");
@@ -11206,6 +11213,10 @@ function mountChat(root) {
   async function blockThinkingOnlyWrite(text, agent) {
     if (!isCodeWriteAttempt(text, agent)) return false;
     const status = TabbyUI.lastGpuStatus;
+    if (TabbyUI.safeModeStatus && TabbyUI.safeModeStatus(status)) {
+      await TabbyUI.alertSafeModeAgent(status);
+      return true;
+    }
     if (!TabbyUI.codeWriteBlockKind(status)) return false;
     await TabbyUI.alertThinkingOnlyWrite(status);
     return true;
@@ -13636,6 +13647,13 @@ function mountChat(root) {
     if (ggufBaseHint) ggufBaseHint.hidden = true;
   }
 
+  function paintSafeModeChrome() {
+    const on = Boolean(TabbyUI.safeModeStatus && TabbyUI.safeModeStatus(TabbyUI.lastGpuStatus));
+    if (safeModeBadge) safeModeBadge.hidden = !on;
+    if (!safeModeHint) return;
+    safeModeHint.hidden = !on;
+  }
+
   function comfyIsStarting(data) {
     if (TabbyUI.comfyIsStarting) return TabbyUI.comfyIsStarting(data);
     if (!data || data.comfy_up) return false;
@@ -13969,6 +13987,7 @@ function mountChat(root) {
     paintActiveContext();
     applyStackOccupancy(data);
     paintCodeWriteHint();
+    paintSafeModeChrome();
     if (modelWait) return;
     if (data && data.down) {
       ensureModelWait(null, { kind: "restart", target: "restart" });
@@ -14088,6 +14107,8 @@ function mountChat(root) {
       if (comfyHint) comfyHint.hidden = true;
       if (ggufBaseHint) ggufBaseHint.hidden = true;
       if (codeWriteHint) codeWriteHint.hidden = true;
+      paintSafeModeChrome();
+      if (safeModeHint) safeModeHint.hidden = true;
       if (steerBtn) {
         steerBtn.hidden = true;
         steerBtn.disabled = true;
@@ -14145,6 +14166,7 @@ function mountChat(root) {
     if (sessionRestoring) sendBtn.disabled = true;
     paintComfyHint();
     paintCodeWriteHint();
+    paintSafeModeChrome();
   }
 
   function appendAssistantToChat(chatId, item) {
@@ -14726,12 +14748,16 @@ function mountChat(root) {
             data = await response.text().catch(() => "");
           }
           const detail = data && typeof data === "object" ? (data.detail || data) : {};
-          if (response.status === 409 && detail && (detail.thinking_only || detail.writes_files === false)) {
+          if (response.status === 409 && detail && (detail.safe_mode || detail.thinking_only || detail.writes_files === false)) {
             poll.stop();
             if (working.discard) working.discard();
             finishChecklistBuild({ chatId, stopped: true });
             persist();
-            await TabbyUI.alertThinkingOnlyWrite(TabbyUI.lastGpuStatus, detail);
+            if (detail.safe_mode) {
+              await TabbyUI.alertSafeModeAgent(TabbyUI.lastGpuStatus, detail);
+            } else {
+              await TabbyUI.alertThinkingOnlyWrite(TabbyUI.lastGpuStatus, detail);
+            }
             stopKind = "stop";
             return;
           }
@@ -17712,6 +17738,7 @@ function mountChat(root) {
       if (loadingBar) loadingBar.hidden = !cur.switching;
       paintComfyHint();
       paintCodeWriteHint();
+      paintSafeModeChrome();
     }));
     storeUnsubs.push(TabbyStore.subscribe("flight", (cur) => {
       const here = Boolean(cur && cur.inFlight && cur.chatId && store.activeId === cur.chatId);

@@ -705,7 +705,13 @@ async def _chat_stream_collector(
 
         tool_format = mc.tool_format or ensure_container_tool_format()
         t_tool_start, t_tool_end = get_toolcall_tags(tool_format)
-        use_tool = params.tool_choice != "none" and bool(t_tool_start)
+        from common.safe_mode import parser_allows_tools
+
+        use_tool = (
+            params.tool_choice != "none"
+            and bool(t_tool_start)
+            and parser_allows_tools(params)
+        )
         use_think = bool(mc.reasoning_start_token)
         parser = TagStreamParser(
             reasoning_start=mc.reasoning_start_token if use_think else None,

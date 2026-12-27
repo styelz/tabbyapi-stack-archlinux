@@ -54,6 +54,21 @@ That first account is the administrator. **Users** creates extra Tabby-only acco
 
 **Chat** is the same Chat Completions pipeline as an editor, without file tools. **Code** is a project folder on this host (Monaco, file tools, preview, container terminal). **Agent** can write; **Ask** and **Plan** only inspect. A page-plus-images job streams the file writes, then collapses that transcript and shows live image generation.
 
+## Safe Mode
+
+Administrators can turn **Safe Mode** on or off for a model on the **Models** page (Safe Mode On/Off beside Vision). The flag is stored on that profile as `safe_mode: true`. Missing or false keeps the usual behavior. Shipped profiles start unrestricted. Chat and Code show **Safe Mode ON** while that loaded model is serving. Switching models applies the destination profile’s flag.
+
+Safe Mode is a chat/tool policy, not a weight sandbox. It does not isolate model loading, native parsers, or the operating system. Prompt text and the chat template cannot turn it off.
+
+When Safe Mode is on for the loaded model:
+
+- Chat stays text-only. Markdown and code fences come back as text.
+- `POST /v1/chat/completions` drops request tools and response `tool_calls`, including Read, Grep, List, and Glob. Editors do not receive model-initiated tool calls.
+- Code **Agent** is refused. Write, Shell, and GenerateImage / GenerateAudio / GenerateVideo are refused.
+- **Ask** and **Plan** can still read the Code workspace.
+- User-typed phrases still work, including `switch to qwen`, `restart`, and `generate an image…`.
+- Switching to an unrestricted model restores tools.
+
 | Page | What it is for |
 |---|---|
 | **Status** | Profile, GPU mode, queue, health, restart, updates, stack backup |

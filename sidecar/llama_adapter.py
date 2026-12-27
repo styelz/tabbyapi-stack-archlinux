@@ -346,6 +346,7 @@ def adapt_chat_payload(
     payload: dict[str, Any],
     *,
     caps: Optional[dict[str, Any]] = None,
+    allow_readonly: bool = False,
 ) -> dict[str, Any]:
     body = dict(payload or {})
     body["model"] = "gpt-4o"
@@ -372,8 +373,25 @@ def adapt_chat_payload(
     blob = _runtime_blob()
     extra_stops.extend(_family_stops(info, blob))
     _merge_stops(body, extra_stops)
-    if (info or {}).get("supports_tools") is False:
+    safe_mode = False
+    try:
+        from common.phrase_switch import profile_safe_mode
+
+        safe_mode = profile_safe_mode()
+    except Exception:
+        safe_mode = False
+    keep_readonly = False
+    if safe_mode and allow_readonly:
+        try:
+            from common.safe_mode import payload_tools_are_readonly
+
+            keep_readonly = payload_tools_are_readonly(payload)
+        except Exception:
+            keep_readonly = False
+    if (safe_mode and not keep_readonly) or (info or {}).get("supports_tools") is False:
         _strip_tools(body)
+        if safe_mode and not keep_readonly:
+            body["tool_choice"] = "none"
     if _needs_simple_prompt(info, blob):
         _simplify_system(body)
     _apply_thinking_kwargs(body, payload or {})

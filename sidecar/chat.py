@@ -55,6 +55,9 @@ async def handle_chat_completion(
     early = handle_if_requested(data, api_base=api_base, defer_switch=True)
     if early is not None:
         return early
+    from common.safe_mode import apply_safe_mode_request, wrap_safe_mode_result
+
+    apply_safe_mode_request(data, allow_readonly=False)
     switching = is_restart_request(data) or bool(requested_profile(data))
     if not switching:
         inject_clipboard_save_hint(data, api_base=api_base)
@@ -120,6 +123,7 @@ async def handle_chat_completion(
         result = await proxy_mod.forward_llm_chat(
             payload, request=request, forward_fn=proxy_fn
         )
+        result = wrap_safe_mode_result(result)
         if isinstance(result, EventSourceResponse):
             handed_off = True
             return EventSourceResponse(

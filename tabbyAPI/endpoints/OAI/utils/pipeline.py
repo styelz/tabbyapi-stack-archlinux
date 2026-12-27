@@ -97,6 +97,20 @@ async def run_chat_completion_turn(
         else:
             return await comfy_idle_response(data, api_base=api_base)
 
+    from common.safe_mode import (
+        apply_safe_mode_request,
+        keep_readonly_tools,
+        wrap_safe_mode_result,
+    )
+
+    allow_readonly = keep_readonly_tools(console=console, code=code, agent=agent)
+    if generate_only and not allow_readonly:
+        from common.safe_mode import code_ui_readonly_request
+
+        allow_readonly = code_ui_readonly_request(request)
+    if not generate_only or not allow_readonly:
+        apply_safe_mode_request(data, allow_readonly=allow_readonly)
+
     if sidecar:
         from sidecar.proxy import forward_llm_chat
 
@@ -104,7 +118,12 @@ async def run_chat_completion_turn(
         if refused is not None:
             return refused
         payload = data.model_dump(mode="json", exclude_none=True)
-        return await forward_llm_chat(payload, request=request)
+        forward_kwargs = {"request": request}
+        if allow_readonly and not generate_only:
+            forward_kwargs["generate_only"] = True
+            forward_kwargs["allow_readonly"] = True
+        result = await forward_llm_chat(payload, **forward_kwargs)
+        return wrap_safe_mode_result(result, allow_readonly=allow_readonly)
 
     async with load_lock:
         if data.model:
@@ -140,16 +159,21 @@ async def run_chat_completion_turn(
     await disconnect_handler.poll()
     if data.stream and not config.developer.disable_request_streaming:
         model.check_context_length(prompt, data, mm_embeddings)
-        return EventSourceResponse(
-            strip_apology_sse(
-                stream_generate_chat_completion(
-                    prompt, mm_embeddings, data, request, model_path, disconnect_handler
-                )
+        return wrap_safe_mode_result(
+            EventSourceResponse(
+                strip_apology_sse(
+                    stream_generate_chat_completion(
+                        prompt, mm_embeddings, data, request, model_path, disconnect_handler
+                    )
+                ),
+                ping=get_sse_ping_interval(),
+                sep="\n",
             ),
-            ping=get_sse_ping_interval(),
-            sep="\n",
+            allow_readonly=allow_readonly,
         )
     response = await generate_chat_completion(
         prompt, mm_embeddings, data, request, model_path, disconnect_handler
     )
-    return strip_response_apologies(response)
+    return wrap_safe_mode_result(
+        strip_response_apologies(response), allow_readonly=allow_readonly
+    )

@@ -532,6 +532,7 @@ def profile_map() -> dict[str, dict]:
             "cache_size": model_cfg.get("cache_size"),
             "vision": bool(model_cfg.get("vision")),
             "thinking_only": data.get("thinking_only"),
+            "safe_mode": data.get("safe_mode") is True,
             "tool_format": model_cfg.get("tool_format"),
             "backend": str(model_cfg.get("backend") or ""),
             "local": bool(data.get("local")) or alias.startswith("hf-"),
@@ -615,6 +616,20 @@ def profile_thinking_only_map(names: Optional[list[str]] = None) -> dict[str, bo
 
         names = available_profiles()
     return {name: profile_is_thinking_only(name) for name in names}
+
+
+def profile_safe_mode(alias: Optional[str] = None) -> bool:
+    """True when this profile is Safe Mode: chat-only, no model-initiated tools.
+
+    Reads the serving profile map at call time so a Models toggle applies
+    without reloading the GPU. Missing or false keeps today's behavior.
+    """
+    key = str(alias or "").strip().lower()
+    if not key:
+        key = serving_profile_name()
+    mapping = profile_map()
+    entry = mapping.get(key) or {}
+    return entry.get("safe_mode") is True
 
 
 def profile_alias_for_model(folder: Optional[str]) -> Optional[str]:

@@ -347,6 +347,10 @@ async def _run_console_job(
             handler,
             agent,
         )
+        if not code:
+            from common.safe_mode import wrap_safe_mode_result
+
+            result = wrap_safe_mode_result(result)
         await _pump_console_result(flight, result, data)
     except asyncio.CancelledError:
         pass
@@ -405,6 +409,10 @@ async def run_console_chat(request: Request, body: dict[str, Any], username: str
     switched = handle_if_requested(data, api_base=api_base, defer_switch=True)
     if switched is not None:
         return switched
+    from common.safe_mode import apply_safe_mode_request, wrap_safe_mode_result
+
+    if not code:
+        apply_safe_mode_request(data)
     if code and agent == "agent":
         from common.phrase_switch import (
             is_restart_request,
@@ -441,6 +449,11 @@ async def run_console_chat(request: Request, body: dict[str, Any], username: str
                     ),
                 },
             )
+        from common.phrase_switch import profile_safe_mode
+        from common.safe_mode import SAFE_MODE_AGENT_DETAIL
+
+        if not switching and profile_safe_mode():
+            raise HTTPException(409, SAFE_MODE_AGENT_DETAIL)
 
     kind = "code" if code else "chat"
     gate = StackGate(
@@ -488,6 +501,8 @@ async def run_console_chat(request: Request, body: dict[str, Any], username: str
             disconnect_handler,
             agent,
         )
+        if not code:
+            result = wrap_safe_mode_result(result)
         if isinstance(result, EventSourceResponse):
             handed_off = True
             return _sse(_stream_held_result(gate, result))

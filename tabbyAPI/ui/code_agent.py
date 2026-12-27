@@ -1815,6 +1815,10 @@ def _execute_tool(
     change: Optional[dict] = None,
 ) -> tuple[str, str]:
     kind = _kind(name)
+    from common.safe_mode import safe_mode_blocks_tool, SAFE_MODE_TOOL_REFUSE
+
+    if safe_mode_blocks_tool(name):
+        return "Tool error", SAFE_MODE_TOOL_REFUSE
     if normalize_agent(agent) != "agent" and kind in _MUTATE_KINDS:
         return "Tool error", _READONLY_REFUSE
     rel = _arg_path(args)
