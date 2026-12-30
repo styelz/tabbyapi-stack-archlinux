@@ -593,6 +593,9 @@ function mountModels(root) {
       .map((rev) => {
         const name = TabbyUI.escapeHtml(rev.name);
         const size = rev.size_bytes != null ? TabbyUI.formatBytes(rev.size_bytes) : "size unknown";
+        const downloadNote = Array.isArray(rev.download_files) && rev.gguf_files && rev.gguf_files.length > 1
+          ? "downloads one quant"
+          : "";
         const files = rev.files ? `${rev.files} files` : "";
         const disabled = "";
         const vramBadge = rev.vram_badge
@@ -614,11 +617,14 @@ function mountModels(root) {
             const label = href
               ? `<a href="${href}" target="_blank" rel="noreferrer"><code>${loc}</code></a>`
               : `<code>${loc}</code>`;
-            return `<div class="muted models-sub">${label}${shard}${sz ? " · " + TabbyUI.escapeHtml(sz) : ""}</div>`;
+            const pick = file.mmproj
+              ? ""
+              : ` <button type="button" class="btn" data-hf="${id}" data-rev="${name}" data-file="${loc}" data-size="${file.size_bytes || ""}" data-source="${TabbyUI.escapeHtml(data.source || source)}">Download</button>`;
+            return `<div class="muted models-sub">${label}${shard}${sz ? " · " + TabbyUI.escapeHtml(sz) : ""}${pick}</div>`;
           })
           .join("");
         return `<tr>
-          <td><code>${name}</code>${files ? `<div class="muted models-sub">${files}</div>` : ""}${missNote}${fileLines}</td>
+          <td><code>${name}</code>${files ? `<div class="muted models-sub">${files}${downloadNote ? " · " + downloadNote : ""}</div>` : ""}${missNote}${fileLines}</td>
           <td class="num">${TabbyUI.escapeHtml(size)}${vramBadge}</td>
           <td class="models-actions">
             <button type="button" class="btn primary" data-hf="${id}" data-rev="${name}" data-size="${rev.size_bytes || ""}" data-source="${TabbyUI.escapeHtml(data.source || source)}" ${disabled}>Download</button>
@@ -967,6 +973,7 @@ function mountModels(root) {
       const size = download.getAttribute("data-size");
       rememberAliasFrom(resultsEl);
       try {
+        const file = download.getAttribute("data-file");
         await beginDownload({
           kind: (download.getAttribute("data-source") || source) === "modelscope" ? "modelscope" : "hf",
           source: download.getAttribute("data-source") || source,
@@ -974,6 +981,7 @@ function mountModels(root) {
           revision: download.getAttribute("data-rev"),
           size_bytes: size ? Number(size) : null,
           format: format,
+          files: file ? [file] : null,
           alias: hfAlias || null,
           pretty: hfPretty || null,
         });

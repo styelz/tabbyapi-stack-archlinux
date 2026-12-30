@@ -159,31 +159,87 @@ def path_size(path: Path) -> int:
 
 
 def library_size(path: Path) -> int:
-    """On-disk size for the library. Extra GGUF quants in the same folder do not stack."""
-    if not path.exists():
-        return 0
-    if path.is_file():
-        return path_size(path)
-    weights: list[int] = []
-    extra = 0
+    """On-disk size for the library, including leftover quants and partial files."""
+    return path_size(path)
+
+
+def folder_has_payload(folder: Path) -> bool:
+    """True when a models folder still holds files worth listing or deleting."""
+    if not folder.is_dir():
+        return False
     try:
-        for child in path.rglob("*"):
-            if not child.is_file():
-                continue
+        for child in folder.rglob("*"):
+            if child.is_file():
+                return True
+    except OSError:
+        return False
+    return False
+
+
+def folder_has_finished_weights(folder: Path) -> bool:
+    """True when the folder already has a loadable weight set."""
+    root = Path(folder)
+    if not root.is_dir():
+        return False
+    gguf_files = list(root.glob("*.gguf"))
+    if gguf_files:
+        from common.gguf_files import folder_gguf_report
+
+        return bool(folder_gguf_report(root).get("complete"))
+    if not (root / "config.json").is_file():
+        return False
+    fm = fetch_models_mod()
+    shards = fm.shards_complete(root)
+    if shards is False:
+        return False
+    return any(root.glob("*.safetensors")) or any(root.glob("model*.safetensors"))
+
+
+def cleanup_finished_download(dest: Path) -> None:
+    """Drop Hub cache leftovers after a download has usable weights."""
+    root = Path(dest)
+    if not root.is_dir():
+        return
+    if not folder_has_finished_weights(root):
+        return
+    for pattern in ("*.incomplete", "*.part"):
+        try:
+            leftovers = list(root.rglob(pattern))
+        except OSError:
+            leftovers = []
+        for path in leftovers:
             try:
-                n = int(child.stat().st_size)
+                path.unlink()
             except OSError:
                 continue
-            name = child.name.lower()
-            if name.endswith(".gguf") and "mmproj" not in name:
-                weights.append(n)
-            else:
-                extra += n
+    cache = root / ".cache"
+    if cache.exists():
+        shutil.rmtree(cache, ignore_errors=True)
+
+
+def sweep_download_leftovers(paths: ModelPaths | None = None) -> None:
+    """Clean finished folders and empty leftovers when no download is running."""
+    p = paths or default_paths()
+    job = read_job(p)
+    if job_is_busy(job):
+        return
+    if not p.models_dir.is_dir():
+        return
+    try:
+        children = list(p.models_dir.iterdir())
     except OSError:
-        return path_size(path)
-    if len(weights) > 1:
-        return max(weights) + extra
-    return sum(weights) + extra
+        return
+    for child in children:
+        if not child.is_dir():
+            continue
+        if not folder_has_payload(child):
+            try:
+                child.rmdir()
+            except OSError:
+                shutil.rmtree(child, ignore_errors=True)
+            continue
+        if folder_has_finished_weights(child):
+            cleanup_finished_download(child)
 
 
 def _weights_folder(model_name: str, models_dir: Path) -> str:
@@ -789,6 +845,28 @@ def _revision_size(api, repo_id: str, revision: str) -> tuple[int | None, int]:
     return (total if known else None, len(files))
 
 
+def _gguf_download_plan(
+    files: list[dict[str, Any]],
+    *,
+    hint: str = "",
+    requested: list[str] | None = None,
+) -> tuple[list[str], int | None]:
+    from common.gguf_files import gguf_download_size_bytes, select_gguf_download_paths
+
+    selected = select_gguf_download_paths(files, hint=hint, requested=requested)
+    return selected, gguf_download_size_bytes(files, selected)
+
+
+def _repo_file_rows(raw_files: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    rows = []
+    for item in raw_files:
+        path = str(item.get("path") or item.get("name") or "").strip()
+        if not path:
+            continue
+        rows.append({"path": path, "size": item.get("size"), "size_bytes": item.get("size_bytes")})
+    return rows
+
+
 def gpu_vram_gb(vram_mib: int) -> int:
     return max(1, int(round(int(vram_mib) / 1024.0))) if vram_mib else 0
 
@@ -886,14 +964,25 @@ def inspect_repo(
             size_bytes, files = None, 0
         gguf_files = [row for row in file_rows if row.get("gguf")]
         missing = missing_gguf_shards(row["name"] for row in gguf_files)
+        download_files: list[str] = []
+        download_size = size_bytes
+        if gguf_repo and file_rows:
+            download_files, planned = _gguf_download_plan(
+                file_rows, hint=f"{parsed} {name}"
+            )
+            if planned is not None:
+                download_size = planned
         revisions.append(
             {
                 "name": name,
-                "size_bytes": size_bytes,
+                "size_bytes": download_size,
                 "files": files,
                 "gguf_files": gguf_files if gguf_repo else [],
+                "download_files": download_files,
                 "missing_shards": missing,
-                **revision_vram_fit(size_bytes, vram_mib, offload=is_gguf_only(parsed, tags)),
+                **revision_vram_fit(
+                    download_size, vram_mib, offload=is_gguf_only(parsed, tags)
+                ),
             }
         )
 
@@ -955,6 +1044,13 @@ def _inspect_modelscope(
     gguf = bool(gguf_files)
     compatible = gguf or is_exllama_compatible(repo_id, tags)
     total = size_bytes if known else None
+    download_files: list[str] = []
+    if gguf:
+        download_files, planned = _gguf_download_plan(
+            file_rows, hint=f"{repo_id} {rev}"
+        )
+        if planned is not None:
+            total = planned
     return {
         "ok": True,
         "id": repo_id,
@@ -969,6 +1065,7 @@ def _inspect_modelscope(
                 "size_bytes": total,
                 "files": len(raw_files),
                 "gguf_files": gguf_files,
+                "download_files": download_files,
                 "missing_shards": missing,
                 **revision_vram_fit(total, vram_mib, offload=gguf),
             }
@@ -1108,12 +1205,17 @@ def library_llms(paths: ModelPaths | None = None, loaded: str | None = None) -> 
         if not child.is_dir():
             continue
         gguf_files = list(child.glob("*.gguf"))
-        if not (child / "config.json").is_file() and not gguf_files:
+        has_cfg = (child / "config.json").is_file()
+        if not folder_has_payload(child):
             continue
+        fm = fetch_models_mod()
+        incomplete_dl = fm.has_incomplete_downloads(child)
         from common.gguf_files import folder_gguf_report
 
         gguf_report = folder_gguf_report(child) if gguf_files else {}
         incomplete_gguf = bool(gguf_files) and not gguf_report.get("complete", True)
+        leftover_only = not has_cfg and not gguf_files
+        partial = incomplete_gguf or incomplete_dl or leftover_only
         entry = profiles.get(child.name.lower()) or {}
         embed = is_embedding_folder(child.name)
         pretty = entry.get("pretty") or _pretty_label(child.name) or child.name
@@ -1132,8 +1234,8 @@ def library_llms(paths: ModelPaths | None = None, loaded: str | None = None) -> 
                 "max_seq_len": entry.get("max_seq_len"),
                 "vision": entry.get("vision"),
                 "safe_mode": bool(entry.get("safe_mode")),
-                "installed": not incomplete_gguf,
-                "partial": incomplete_gguf,
+                "installed": not partial,
+                "partial": partial,
                 "missing_shards": list(gguf_report.get("missing_shards") or []),
             }
         )
@@ -1176,6 +1278,7 @@ def library_state(
 ) -> dict:
     p = paths or default_paths()
     recover_stale_job(p)
+    sweep_download_leftovers(p)
     loaded_name = loaded if loaded is not None else _loaded_folder()
     return {
         "ok": True,
@@ -1300,7 +1403,13 @@ def _prepare_hf_job(body: dict, paths: ModelPaths, hf_api=None) -> dict:
     repo_id = parse_repo_id(str(body.get("repo_id") or body.get("id") or ""))
     if not repo_id:
         raise ModelsError("repo_id is required")
-    revision = str(body.get("revision") or "main").strip() or "main"
+    default_rev = (
+        "master"
+        if str(body.get("kind") or body.get("source") or "").strip().lower()
+        in {"modelscope", "ms"}
+        else "main"
+    )
+    revision = str(body.get("revision") or default_rev).strip() or default_rev
     folder = hf_folder_name(repo_id, revision)
     dest = (paths.models_dir / folder).resolve()
     models_root = paths.models_dir.resolve()
@@ -1330,6 +1439,32 @@ def _prepare_hf_job(body: dict, paths: ModelPaths, hf_api=None) -> dict:
         size_bytes = int(size_bytes) if size_bytes is not None else None
     except (TypeError, ValueError):
         size_bytes = None
+    requested = body.get("files") or body.get("file") or []
+    if isinstance(requested, str):
+        requested = [requested]
+    requested = [str(name).strip() for name in requested if str(name).strip()]
+    download_files: list[str] = []
+    source = normalize_source(body.get("source") or body.get("kind"))
+    if fmt == "gguf" or requested:
+        raw_files: list[dict[str, Any]] = []
+        try:
+            if source == "modelscope" or str(body.get("kind") or "").strip().lower() == "modelscope":
+                from ui.modelscope import list_modelscope_files
+
+                raw_files = _repo_file_rows(list_modelscope_files(repo_id, revision or "master"))
+            else:
+                api = hf_api or _hf_api()
+                raw_files = _repo_file_rows(_revision_files(api, repo_id, revision))
+        except Exception:
+            raw_files = []
+        if raw_files:
+            download_files, planned = _gguf_download_plan(
+                raw_files,
+                hint=f"{repo_id} {revision} {folder}",
+                requested=requested or None,
+            )
+            if planned is not None:
+                size_bytes = planned
     if size_bytes is None:
         try:
             api = hf_api or _hf_api()
@@ -1349,6 +1484,7 @@ def _prepare_hf_job(body: dict, paths: ModelPaths, hf_api=None) -> dict:
         "alias": optional_alias(body.get("alias") or body.get("name") or ""),
         "pretty": optional_pretty(body.get("pretty") or ""),
         "format": fmt,
+        "files": download_files,
         "dests": [str(dest)],
         "percent": 0,
         "bytes_done": 0,
@@ -1506,6 +1642,8 @@ def _run_job(job_id: str) -> None:
             _run_hf_job(job, paths)
         if _CANCEL.is_set():
             raise DownloadCancelled("cancelled")
+        for root in job_watch_roots(read_job(paths) or job, paths):
+            cleanup_finished_download(root)
         done_bytes = job_download_bytes(read_job(paths) or job, paths)
         total_bytes = int((read_job(paths) or job).get("bytes_total") or 0) or done_bytes
         final = {
@@ -1586,6 +1724,32 @@ def _run_catalog_job(job: dict, paths: ModelPaths) -> None:
             None,
             tqdm_class=progress_cls,
         )
+        dest = fm.dest_path(item, paths.root, paths.resolved_comfy())
+        if dest.is_dir():
+            cleanup_finished_download(dest)
+
+
+def _job_download_files(job: dict, paths: ModelPaths) -> list[str]:
+    files = [str(name).strip() for name in (job.get("files") or []) if str(name).strip()]
+    if files or str(job.get("format") or "") != "gguf":
+        return files
+    repo_id = str(job.get("repo_id") or "")
+    revision = str(job.get("revision") or "main")
+    raw_files: list[dict[str, Any]] = []
+    try:
+        if job.get("kind") == "modelscope":
+            from ui.modelscope import list_modelscope_files
+
+            raw_files = _repo_file_rows(list_modelscope_files(repo_id, revision or "master"))
+        else:
+            raw_files = _repo_file_rows(_revision_files(_hf_api(), repo_id, revision))
+    except Exception:
+        return []
+    planned, _size = _gguf_download_plan(
+        raw_files,
+        hint=f"{repo_id} {revision} {job.get('folder') or ''}",
+    )
+    return planned
 
 
 def _run_hf_job(job: dict, paths: ModelPaths) -> None:
@@ -1602,9 +1766,13 @@ def _run_hf_job(job: dict, paths: ModelPaths) -> None:
         "dest": f"tabby/models/{folder}",
         "ready": ["config.json"] if job.get("format") != "gguf" else [],
     }
+    download_files = _job_download_files(job, paths)
+    if download_files:
+        item["allow_patterns"] = download_files
     patch_job(paths, message=f"Downloading {repo_id}", file=repo_id)
     fm.download_item(item, dest, tqdm_class=_job_tqdm_class(paths))
     _assert_downloaded_weights(dest)
+    cleanup_finished_download(dest)
 
 
 def _assert_downloaded_weights(dest: Path) -> None:
@@ -1620,6 +1788,12 @@ def _assert_downloaded_weights(dest: Path) -> None:
         report = folder_gguf_report(dest)
         if report.get("missing_shards"):
             raise ModelsError(incomplete_gguf_message(dest), 409)
+    fm = fetch_models_mod()
+    if fm.has_incomplete_downloads(dest) and not has_cfg and not has_gguf:
+        raise ModelsError(
+            "Download finished but partial files are still present.",
+            409,
+        )
 
 
 def _run_modelscope_job(job: dict, paths: ModelPaths) -> None:
@@ -1650,12 +1824,14 @@ def _run_modelscope_job(job: dict, paths: ModelPaths) -> None:
             revision=revision,
             progress=progress,
             cancelled=_CANCEL.is_set,
+            allow_paths=_job_download_files(job, paths) or None,
         )
     except ModelScopeError as exc:
         if str(exc) == "cancelled" or _CANCEL.is_set():
             raise DownloadCancelled("cancelled") from exc
         raise ModelsError(str(exc), exc.status) from exc
     _assert_downloaded_weights(dest)
+    cleanup_finished_download(dest)
 
 
 def profile_slug(folder_name: str) -> str:

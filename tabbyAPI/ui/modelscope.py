@@ -110,10 +110,22 @@ def download_modelscope_snapshot(
     progress: Callable[[int, int, str], None] | None = None,
     cancelled: Callable[[], bool] | None = None,
     fetch_files: Callable[[str, str], list[dict[str, Any]]] | None = None,
+    allow_paths: list[str] | None = None,
 ) -> None:
     files = (fetch_files or list_modelscope_files)(repo_id, revision)
     if not files:
         raise ModelScopeError("ModelScope repo has no files.", 404)
+    if allow_paths:
+        wanted = {str(path).strip() for path in allow_paths if str(path).strip()}
+        wanted_names = {Path(path).name for path in wanted}
+        files = [
+            item
+            for item in files
+            if str(item.get("path") or "").strip() in wanted
+            or Path(str(item.get("path") or "")).name in wanted_names
+        ]
+        if not files:
+            raise ModelScopeError("ModelScope repo has none of the selected files.", 404)
     dest.mkdir(parents=True, exist_ok=True)
     total = 0
     for item in files:

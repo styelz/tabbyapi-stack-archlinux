@@ -14,6 +14,7 @@ from common.gguf_files import (
     incomplete_gguf_message,
     missing_gguf_shards,
     parse_gguf_shard,
+    select_gguf_download_paths,
 )
 from ui.models import inspect_repo, search_models
 from ui.modelscope import search_modelscope
@@ -58,6 +59,48 @@ class GgufShardTests(unittest.TestCase):
         )
         self.assertEqual(rows[0]["shard_index"], 1)
         self.assertIn("huggingface.co/org/repo/resolve/main/", rows[0]["url"])
+
+    def test_select_one_quant_from_multi_quant_repo(self):
+        files = [
+            {"path": "README.md", "size": 10},
+            {"path": "model.Q2_K.gguf", "size": 20},
+            {"path": "model.Q4_K_M.gguf", "size": 40},
+            {"path": "model.Q8_0.gguf", "size": 80},
+            {"path": "mmproj-f16.gguf", "size": 5},
+        ]
+        chosen = select_gguf_download_paths(files, hint="org/model-GGUF main")
+        self.assertEqual(
+            chosen,
+            ["README.md", "mmproj-f16.gguf", "model.Q4_K_M.gguf"],
+        )
+        hinted = select_gguf_download_paths(
+            files, hint="org/model-Q8_0-GGUF"
+        )
+        self.assertIn("model.Q8_0.gguf", hinted)
+        self.assertNotIn("model.Q4_K_M.gguf", hinted)
+        picked = select_gguf_download_paths(
+            files, requested=["model.Q2_K.gguf"]
+        )
+        self.assertIn("model.Q2_K.gguf", picked)
+        self.assertNotIn("model.Q8_0.gguf", picked)
+
+    def test_select_keeps_split_shards_together(self):
+        files = [
+            {"path": "Qwen-Q4_K_M-00001-of-00002.gguf", "size": 10},
+            {"path": "Qwen-Q4_K_M-00002-of-00002.gguf", "size": 10},
+            {"path": "Qwen-Q8_0-00001-of-00002.gguf", "size": 20},
+            {"path": "Qwen-Q8_0-00002-of-00002.gguf", "size": 20},
+        ]
+        chosen = select_gguf_download_paths(
+            files, requested=["Qwen-Q4_K_M-00001-of-00002.gguf"]
+        )
+        self.assertEqual(
+            chosen,
+            [
+                "Qwen-Q4_K_M-00001-of-00002.gguf",
+                "Qwen-Q4_K_M-00002-of-00002.gguf",
+            ],
+        )
 
 
 class FakeSibling:

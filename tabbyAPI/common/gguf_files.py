@@ -117,3 +117,140 @@ def incomplete_gguf_message(folder: Path, missing: list[str] | None = None) -> s
         f"{folder.name} is a split GGUF and is missing {shown}{extra}. "
         "Download every shard into the same folder before loading."
     )
+
+
+QUANT_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9])(IQ\d(?:_[A-Z0-9]+)?|Q\d(?:_[0-9KMSL]+)*|BF16|F16|F32)(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+PREFERRED_GGUF_QUANTS = (
+    "Q4_K_M",
+    "Q4_K_S",
+    "Q5_K_M",
+    "Q4_0",
+    "Q5_K_S",
+    "Q6_K",
+    "IQ4_XS",
+    "Q3_K_M",
+    "Q8_0",
+    "Q2_K",
+)
+
+
+def gguf_quant_token(name: str) -> str:
+    """Return the quant tag in a GGUF filename or repo id, if any."""
+    text = Path(str(name or "")).name
+    shard = parse_gguf_shard(text)
+    stem = shard[0] if shard else Path(text).stem
+    matches = QUANT_TOKEN_RE.findall(stem.replace("-", "_"))
+    if not matches:
+        matches = QUANT_TOKEN_RE.findall(str(name or "").replace("-", "_"))
+    return matches[-1].upper() if matches else ""
+
+
+def _gguf_group_key(path: str) -> str:
+    name = Path(str(path or "")).name
+    shard = parse_gguf_shard(name)
+    stem = shard[0] if shard else Path(name).stem
+    return stem.lower()
+
+
+def _file_path_size(item: dict[str, Any] | str) -> tuple[str, int | None]:
+    if isinstance(item, str):
+        return item, None
+    path = str(item.get("path") or item.get("name") or "").strip()
+    size = item.get("size_bytes")
+    if size is None:
+        size = item.get("size")
+    try:
+        size_bytes = int(size) if size is not None else None
+    except (TypeError, ValueError):
+        size_bytes = None
+    return path, size_bytes
+
+
+def select_gguf_download_paths(
+    files: Iterable[dict[str, Any] | str],
+    *,
+    hint: str = "",
+    requested: Iterable[str] | None = None,
+) -> list[str]:
+    """Pick one GGUF weight set plus sidecars. Multi-quant repos otherwise fill the disk."""
+    rows: list[tuple[str, int | None]] = []
+    for item in files:
+        path, size = _file_path_size(item)
+        if path and not path.endswith("/"):
+            rows.append((path, size))
+    if not rows:
+        return []
+    gguf_rows = [(path, size) for path, size in rows if path.lower().endswith(".gguf")]
+    if not gguf_rows:
+        return [path for path, _size in rows]
+    others = [path for path, _size in rows if not path.lower().endswith(".gguf")]
+    mmproj = [path for path, _size in gguf_rows if is_mmproj_name(path)]
+    weights = [(path, size) for path, size in gguf_rows if not is_mmproj_name(path)]
+    groups: dict[str, list[tuple[str, int | None]]] = {}
+    for path, size in weights:
+        groups.setdefault(_gguf_group_key(path), []).append((path, size))
+    if not groups:
+        return others + mmproj
+
+    wanted = [str(name).strip() for name in (requested or []) if str(name).strip()]
+    chosen_key = ""
+    if wanted:
+        wanted_names = {Path(name).name.lower() for name in wanted}
+        wanted_paths = {name.lower() for name in wanted}
+        for key, members in groups.items():
+            if any(
+                path.lower() in wanted_paths or Path(path).name.lower() in wanted_names
+                for path, _size in members
+            ):
+                chosen_key = key
+                break
+    if not chosen_key:
+        hint_quant = gguf_quant_token(hint)
+        if hint_quant:
+            for key, members in groups.items():
+                token = gguf_quant_token(members[0][0])
+                if token == hint_quant:
+                    chosen_key = key
+                    break
+    if not chosen_key:
+        by_quant = {
+            gguf_quant_token(members[0][0]): key for key, members in groups.items()
+        }
+        for quant in PREFERRED_GGUF_QUANTS:
+            if quant in by_quant:
+                chosen_key = by_quant[quant]
+                break
+    if not chosen_key:
+        def group_size(members: list[tuple[str, int | None]]) -> int:
+            total = 0
+            known = False
+            for _path, size in members:
+                if size is not None:
+                    known = True
+                    total += size
+            return total if known else 0
+
+        chosen_key = min(groups, key=lambda key: (group_size(groups[key]) or 10**18, key))
+
+    chosen = [path for path, _size in groups[chosen_key]]
+    chosen.sort()
+    return others + mmproj + chosen
+
+
+def gguf_download_size_bytes(
+    files: Iterable[dict[str, Any] | str],
+    selected: Iterable[str],
+) -> int | None:
+    wanted = {str(path) for path in selected}
+    total = 0
+    known = False
+    for item in files:
+        path, size = _file_path_size(item)
+        if path not in wanted or size is None:
+            continue
+        known = True
+        total += size
+    return total if known else None

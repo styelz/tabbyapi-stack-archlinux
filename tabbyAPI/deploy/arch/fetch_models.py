@@ -315,7 +315,15 @@ def dest_path(item: dict, tabby: Path, comfy: Path) -> Path:
 
 def has_incomplete_downloads(dest: Path) -> bool:
     """True when an earlier interrupted run left partial files behind."""
-    return any(next(dest.glob(pattern), None) is not None for pattern in INCOMPLETE_GLOBS)
+    root = Path(dest)
+    if not root.is_dir():
+        return False
+    if any(next(root.glob(pattern), None) is not None for pattern in INCOMPLETE_GLOBS):
+        return True
+    try:
+        return any(root.rglob("*.incomplete")) or any(root.rglob("*.part"))
+    except OSError:
+        return False
 
 
 def shards_complete(dest: Path) -> bool | None:
@@ -699,13 +707,22 @@ def download_item(item: dict, dest: Path, tqdm_class=None) -> None:
                 # that the next run neither sees nor reuses.
                 shutil.rmtree(tmp, ignore_errors=True)
             return
-        snapshot_download(
-            repo_id=repo,
-            revision=revision,
-            local_dir=str(dest),
-            token=token,
+        snapshot_kwargs = {
+            "repo_id": repo,
+            "revision": revision,
+            "local_dir": str(dest),
+            "token": token,
             **_hf_progress_kwargs(snapshot_download, progress_cls),
-        )
+        }
+        patterns = item.get("allow_patterns")
+        if patterns:
+            try:
+                params = inspect.signature(snapshot_download).parameters
+            except (TypeError, ValueError):
+                params = {}
+            if "allow_patterns" in params:
+                snapshot_kwargs["allow_patterns"] = list(patterns)
+        snapshot_download(**snapshot_kwargs)
     except Exception as exc:
         if exc.__class__.__name__ == "DownloadCancelled":
             raise

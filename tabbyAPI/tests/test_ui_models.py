@@ -433,6 +433,56 @@ class LibraryAndDeleteTests(unittest.TestCase):
         with self.assertRaises(ui_models.ModelsError):
             parse_vision("maybe")
 
+    def test_library_lists_incomplete_cache_only_folder(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            paths = _paths(root)
+            folder = paths.models_dir / "Qwen4-35B-A3B-OBLITERATED-Q4_K_M-GGUF"
+            cache = folder / ".cache" / "huggingface" / "download"
+            cache.mkdir(parents=True)
+            (folder / "README.md").write_text("partial", encoding="utf-8")
+            (cache / "weights.gguf.incomplete").write_bytes(b"x" * 4096)
+            data = library_state(paths, loaded="")
+            row = next(item for item in data["llms"] if item["id"] == folder.name)
+            self.assertTrue(row["partial"])
+            self.assertFalse(row["installed"])
+            self.assertGreaterEqual(row["size_bytes"], 4096)
+            delete_model({"kind": "llm", "id": folder.name}, paths=paths, loaded="")
+            self.assertFalse(folder.exists())
+
+    def test_library_sweep_clears_cache_after_finished_download(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            paths = _paths(root)
+            folder = _llm_folder(paths.models_dir, "Finished-exl3")
+            cache = folder / ".cache" / "huggingface" / "download"
+            cache.mkdir(parents=True)
+            (cache / "model.safetensors.metadata").write_text("ok", encoding="utf-8")
+            leftover = cache / "old-hash.incomplete"
+            leftover.write_bytes(b"stale")
+            data = library_state(paths, loaded="")
+            row = next(item for item in data["llms"] if item["id"] == folder.name)
+            self.assertTrue(row["installed"])
+            self.assertFalse((folder / ".cache").exists())
+            self.assertFalse(leftover.exists())
+
+    def test_library_keeps_partial_exl3_shards(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            paths = _paths(root)
+            folder = paths.models_dir / "Partial-exl3"
+            folder.mkdir()
+            (folder / "config.json").write_text("{}", encoding="utf-8")
+            (folder / "model-00001-of-00002.safetensors").write_bytes(b"shard")
+            cache = folder / ".cache" / "huggingface" / "download"
+            cache.mkdir(parents=True)
+            partial = cache / "model-00002-of-00002.safetensors.incomplete"
+            partial.write_bytes(b"partial")
+            data = library_state(paths, loaded="")
+            row = next(item for item in data["llms"] if item["id"] == folder.name)
+            self.assertTrue(row["partial"])
+            self.assertTrue(partial.is_file())
+
     def test_library_lists_gguf_folder_without_config(self):
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)
@@ -492,7 +542,7 @@ class LibraryAndDeleteTests(unittest.TestCase):
             (folder / "Q2_K.gguf").write_bytes(b"x" * 40)
             data = library_state(paths, loaded="")
             row = next(item for item in data["llms"] if item["id"] == folder.name)
-            self.assertEqual(row["size_bytes"], 200)
+            self.assertEqual(row["size_bytes"], 320)
 
     def test_alias_taken_by_gguf_file_is_same_folder(self):
         with tempfile.TemporaryDirectory() as raw:
@@ -932,6 +982,43 @@ class JobStateTests(unittest.TestCase):
             self.assertEqual(job["folder"], "My-exl3-4.00bpw")
             self.assertIsNone(job["alias"])
             self.assertTrue(job["dests"][0].endswith("My-exl3-4.00bpw"))
+
+    def test_start_gguf_job_selects_one_quant(self):
+        class GgufApi:
+            def model_info(self, repo_id, revision=None, files_metadata=False):
+                siblings = [
+                    SimpleNamespace(rfilename="README.md", size=10),
+                    SimpleNamespace(rfilename="model.Q2_K.gguf", size=20),
+                    SimpleNamespace(rfilename="model.Q4_K_M.gguf", size=40),
+                    SimpleNamespace(rfilename="model.Q8_0.gguf", size=80),
+                ]
+                return SimpleNamespace(
+                    id=repo_id,
+                    siblings=siblings,
+                    tags=["gguf"],
+                    gated=False,
+                    private=False,
+                )
+
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            paths = _paths(root)
+            with mock.patch.object(ui_models, "disk_usage_for", return_value=DISK_OK):
+                payload = start_download(
+                    {
+                        "kind": "hf",
+                        "repo_id": "org/Deep-GGUF",
+                        "revision": "main",
+                        "format": "gguf",
+                        "size_bytes": 150,
+                    },
+                    paths=paths,
+                    spawn=False,
+                    hf_api=GgufApi(),
+                )
+            job = payload["job"]
+            self.assertEqual(job["files"], ["README.md", "model.Q4_K_M.gguf"])
+            self.assertEqual(job["bytes_total"], 50)
 
     def test_start_hf_job_stores_alias(self):
         with tempfile.TemporaryDirectory() as raw:
