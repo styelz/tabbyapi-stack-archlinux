@@ -1135,5 +1135,49 @@ class ModelsJsTests(unittest.TestCase):
         self.assertIn('force: true', text)
 
 
+class DownloadByteProgressTests(unittest.TestCase):
+    def test_folder_bytes_include_partial_files(self):
+        with tempfile.TemporaryDirectory() as raw:
+            folder = Path(raw) / "Qwen-GGUF"
+            folder.mkdir()
+            (folder / "config.json").write_bytes(b"{}")
+            cache = folder / ".cache" / "huggingface" / "download"
+            cache.mkdir(parents=True)
+            (cache / "model.gguf.incomplete").write_bytes(b"x" * 1500)
+            self.assertEqual(ui_models.path_download_bytes(folder), 1502)
+
+    def test_running_percent_follows_bytes_not_file_count(self):
+        # Two of three files would look like 66%, but 8 GiB of 32 GiB is 25%.
+        gib = 1024 * 1024 * 1024
+        self.assertEqual(ui_models.byte_percent(8 * gib, 32 * gib), 25)
+        self.assertEqual(ui_models.byte_percent(32 * gib, 32 * gib), 99)
+        self.assertEqual(ui_models.byte_percent(32 * gib, 32 * gib, finished=True), 100)
+
+    def test_publish_byte_progress_uses_folder_size(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            paths = _paths(root)
+            folder = paths.models_dir / "Big-GGUF"
+            folder.mkdir(parents=True)
+            (folder / "shard.incomplete").write_bytes(b"y" * 4000)
+            write_job(
+                {
+                    "id": "job-bytes",
+                    "status": "running",
+                    "kind": "hf",
+                    "folder": "Big-GGUF",
+                    "dests": [str(folder)],
+                    "bytes_done": 2,
+                    "bytes_total": 10000,
+                    "percent": 66,
+                },
+                paths,
+            )
+            job = ui_models.publish_byte_progress(paths)
+            self.assertEqual(job["bytes_done"], 4000)
+            self.assertEqual(job["bytes_total"], 10000)
+            self.assertEqual(job["percent"], 40)
+
+
 if __name__ == "__main__":
     unittest.main()

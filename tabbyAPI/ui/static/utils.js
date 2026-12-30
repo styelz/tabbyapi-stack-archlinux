@@ -2229,8 +2229,10 @@
     const bits = [];
     if (job.message) bits.push(job.message);
     if (job.file && job.file !== job.message) bits.push(job.file);
-    if (job.bytes_total) {
-      bits.push(`${formatBytes(job.bytes_done || 0)} / ${formatBytes(job.bytes_total)}`);
+    const total = Number(job.bytes_total) || 0;
+    const done = Number(job.bytes_done) || 0;
+    if (done || total) {
+      bits.push(total ? `${formatBytes(done)} / ${formatBytes(total)}` : formatBytes(done));
     }
     return bits.join(" · ");
   }
@@ -2238,7 +2240,14 @@
   function paintDownloadJob(modal, job) {
     if (!modal || !job) return;
     const line = downloadJobLine(job);
-    if (job.percent != null) modal.setProgress(job.percent, line || job.status || "Downloading");
+    const total = Number(job.bytes_total) || 0;
+    const done = Number(job.bytes_done) || 0;
+    let percent = job.percent;
+    if (total > 0) {
+      percent = Math.max(0, Math.min(100, Math.round((done * 100) / total)));
+      if (jobBusyStatus(job.status) && percent >= 100) percent = 99;
+    }
+    if (percent != null) modal.setProgress(percent, line || job.status || "Downloading");
     else if (line) modal.setNote(line);
     if (line && line !== modal._lastDownloadLine) {
       modal._lastDownloadLine = line;

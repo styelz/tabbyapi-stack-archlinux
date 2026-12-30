@@ -200,7 +200,11 @@ function mountModels(root) {
     if (!window.TabbyTasks || !job || !job.id) return;
     const tid = "download:" + job.id;
     if (jobBusy(job)) {
-      const pct = Math.max(0, Math.min(100, Number(job.percent) || 0));
+      const total = Number(job.bytes_total) || 0;
+      const done = Number(job.bytes_done) || 0;
+      const pct = total > 0
+        ? Math.max(0, Math.min(99, Math.round((done * 100) / total)))
+        : Math.max(0, Math.min(100, Number(job.percent) || 0));
       const label = job.label || "Download";
       const existing = TabbyTasks.get().find((t) => t.id === tid);
       if (existing) {
@@ -228,15 +232,21 @@ function mountModels(root) {
     paintedJobId = job.id || paintedJobId;
     jobEl.classList.toggle("is-error", job.status === "error");
     jobEl.classList.toggle("is-done", job.status === "done");
-    const percent = Math.max(0, Math.min(100, Number(job.percent) || 0));
+    const total = Number(job.bytes_total) || 0;
+    const done = Number(job.bytes_done) || 0;
+    let percent = Math.max(0, Math.min(100, Number(job.percent) || 0));
+    if (total > 0) {
+      percent = Math.max(0, Math.min(100, Math.round((done * 100) / total)));
+      if (jobBusy(job) && percent >= 100) percent = 99;
+    }
     jobFill.style.width = `${percent}%`;
     jobPct.textContent = `${percent}%`;
     jobTitle.textContent = job.label || "Download";
     const bits = [job.message || job.status || ""];
     if (jobBusy(job)) {
       if (job.file) bits.push(job.file);
-      if (job.bytes_total) {
-        bits.push(`${TabbyUI.formatBytes(job.bytes_done || 0)} / ${TabbyUI.formatBytes(job.bytes_total)}`);
+      if (done || total) {
+        bits.push(total ? `${TabbyUI.formatBytes(done)} / ${TabbyUI.formatBytes(total)}` : TabbyUI.formatBytes(done));
       }
     }
     jobMsg.textContent = bits.filter(Boolean).join(" · ");
@@ -683,7 +693,7 @@ function mountModels(root) {
 
   function startPoll() {
     if (pollTimer) return;
-    pollTimer = window.setInterval(pollJob, 5000);
+    pollTimer = window.setInterval(pollJob, 1000);
   }
 
   function stopPoll() {

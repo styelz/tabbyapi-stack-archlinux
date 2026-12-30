@@ -63,5 +63,8 @@ class ModelsJobBannerTests(unittest.TestCase):
         paint = self.src.split("function paintJob(job)")[1].split("function libraryRows")[0]
         self.assertIn("if (jobBusy(job))", paint)
         self.assertIn("job.bytes_total", paint)
+        self.assertIn("job.bytes_done", paint)
         self.assertIn("formatBytes", paint)
+        self.assertIn("done * 100", paint)
         self.assertIn('jobCancel.textContent = busy ? "Cancel" : "Dismiss"', paint)
+        self.assertIn("setInterval(pollJob, 1000)", self.src)

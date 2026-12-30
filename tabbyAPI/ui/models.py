@@ -1370,6 +1370,101 @@ def cancel_download(paths: ModelPaths | None = None) -> dict:
     return {"ok": True, "job": patched}
 
 
+def path_download_bytes(path: Path) -> int:
+    """Bytes currently on disk for a download folder, including partial files."""
+    root = Path(path)
+    if not root.exists():
+        return 0
+    if root.is_file():
+        try:
+            return int(root.stat().st_size)
+        except OSError:
+            return 0
+    total = 0
+    for dirpath, _dirnames, filenames in os.walk(root):
+        for name in filenames:
+            try:
+                total += int((Path(dirpath) / name).stat().st_size)
+            except OSError:
+                continue
+    return total
+
+
+def byte_percent(done: int, total: int, *, finished: bool = False) -> int:
+    if finished:
+        return 100
+    if total <= 0:
+        return 0
+    return max(0, min(99, int(done * 100 / total)))
+
+
+def job_watch_roots(job: dict, paths: ModelPaths) -> list[Path]:
+    roots: list[Path] = []
+    seen: set[str] = set()
+
+    def add(path: Path) -> None:
+        key = str(path)
+        if key in seen:
+            return
+        seen.add(key)
+        roots.append(path)
+
+    folder = str(job.get("folder") or "").strip()
+    if folder:
+        add(paths.models_dir / folder)
+    fm = None
+    for raw in job.get("dests") or []:
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        dest = Path(text)
+        if dest.is_absolute():
+            add(dest)
+            continue
+        if fm is None:
+            fm = fetch_models_mod()
+        try:
+            add(fm.dest_path({"dest": text}, paths.root, paths.resolved_comfy()))
+        except Exception:
+            add(paths.root / text)
+    return roots
+
+
+def job_download_bytes(job: dict, paths: ModelPaths) -> int:
+    return sum(path_download_bytes(root) for root in job_watch_roots(job, paths))
+
+
+def publish_byte_progress(paths: ModelPaths) -> dict | None:
+    job = read_job(paths)
+    if not job_is_busy(job):
+        return job
+    done = job_download_bytes(job or {}, paths)
+    total = int((job or {}).get("bytes_total") or 0)
+    if total and done > total:
+        total = done
+    return patch_job(
+        paths,
+        bytes_done=done,
+        bytes_total=total,
+        percent=byte_percent(done, total),
+    )
+
+
+def _start_byte_monitor(paths: ModelPaths) -> tuple[threading.Event, threading.Thread]:
+    stop = threading.Event()
+
+    def loop() -> None:
+        publish_byte_progress(paths)
+        while not stop.wait(0.5):
+            if _CANCEL.is_set():
+                break
+            publish_byte_progress(paths)
+
+    thread = threading.Thread(target=loop, name="model-download-bytes", daemon=True)
+    thread.start()
+    return stop, thread
+
+
 def _job_tqdm_class(paths: ModelPaths) -> Callable:
     from tqdm.auto import tqdm
 
@@ -1383,18 +1478,11 @@ def _job_tqdm_class(paths: ModelPaths) -> Callable:
             if _CANCEL.is_set():
                 raise DownloadCancelled("cancelled")
             result = super().update(n)
-            total = int(self.total or 0)
-            done = int(self.n or 0)
-            percent = min(100, int(done * 100 / total)) if total else 0
+            # Hugging Face snapshot_download uses this bar for file counts, not
+            # bytes. Byte progress comes from the folder-size monitor.
             desc = str(self.desc or "").strip()
-            patch_job(
-                paths,
-                percent=percent,
-                bytes_done=done,
-                bytes_total=total or (read_job(paths) or {}).get("bytes_total") or 0,
-                file=desc,
-                status="running",
-            )
+            if desc:
+                patch_job(paths, file=desc, status="running")
             return result
 
     return JobTqdm
@@ -1406,6 +1494,7 @@ def _run_job(job_id: str) -> None:
     if str(job.get("id") or "") != job_id:
         return
     patch_job(paths, status="running", message="Starting download")
+    stop_monitor, monitor = _start_byte_monitor(paths)
     try:
         if _CANCEL.is_set():
             raise DownloadCancelled("cancelled")
@@ -1417,9 +1506,13 @@ def _run_job(job_id: str) -> None:
             _run_hf_job(job, paths)
         if _CANCEL.is_set():
             raise DownloadCancelled("cancelled")
+        done_bytes = job_download_bytes(read_job(paths) or job, paths)
+        total_bytes = int((read_job(paths) or job).get("bytes_total") or 0) or done_bytes
         final = {
             "status": "done",
             "percent": 100,
+            "bytes_done": done_bytes or total_bytes,
+            "bytes_total": total_bytes,
             "message": "Download finished",
             "error": None,
             "file": "",
@@ -1460,6 +1553,9 @@ def _run_job(job_id: str) -> None:
             patch_job(paths, status="error", error=message, message=message)
         else:
             patch_job(paths, status="error", error=str(exc) or "Download failed", message=str(exc))
+    finally:
+        stop_monitor.set()
+        monitor.join(timeout=2)
 
 
 def _run_catalog_job(job: dict, paths: ModelPaths) -> None:
