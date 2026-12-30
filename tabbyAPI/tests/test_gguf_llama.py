@@ -699,6 +699,7 @@ class InstallerLlamaTests(unittest.TestCase):
         src = Path(__file__).resolve().parents[2] / "install.sh"
         text = src.read_text(encoding="utf-8")
         self.assertIn("Installing llama.cpp (GGUF)", text)
+        self.assertIn("llama.cpp updated", text)
         self.assertIn("llamacpp.service", text)
         self.assertIn("llama-start.sh", text)
         self.assertIn("GGML_CUDA", text)
@@ -735,6 +736,8 @@ class InstallerLlamaTests(unittest.TestCase):
         self.assertIn("LLAMA_CACHE_RAM:-0", start.read_text(encoding="utf-8"))
         self.assertIn("--batch-size", start.read_text(encoding="utf-8"))
         self.assertIn("--kv-unified", start.read_text(encoding="utf-8"))
+        self.assertIn("00001-of-", start.read_text(encoding="utf-8"))
+        self.assertIn("LLAMA_MMPROJ", start.read_text(encoding="utf-8"))
         unit = (root / "deploy/arch/llamacpp.service").read_text(encoding="utf-8")
         self.assertIn("MemoryMax=18G", unit)
         self.assertIn("OOMScoreAdjust=800", unit)

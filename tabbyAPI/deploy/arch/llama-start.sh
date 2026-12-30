@@ -39,24 +39,32 @@ if [[ ! -f "$LLAMA_MODEL" ]]; then
 fi
 # Split GGUFs need every shard beside the first file. A missing 00002 makes
 # llama-server exit immediately; fail here so systemd is not left looping.
-python3 - "$LLAMA_MODEL" <<'PY'
+# llama.cpp also refuses to load shard 00002 even when every file is present.
+LLAMA_MODEL="$(python3 - "$LLAMA_MODEL" <<'PY'
 import re, sys
 from pathlib import Path
 path = Path(sys.argv[1])
 match = re.match(r"^(?P<stem>.+)-(?P<index>\d{5})-of-(?P<total>\d{5})\.gguf$", path.name, re.I)
-if not match:
-    raise SystemExit(0)
-total = int(match.group("total"))
-stem = match.group("stem")
-missing = [
-    f"{stem}-{index:05d}-of-{total:05d}.gguf"
-    for index in range(1, total + 1)
-    if not (path.parent / f"{stem}-{index:05d}-of-{total:05d}.gguf").is_file()
-]
-if missing:
-    print("Split GGUF is missing: " + ", ".join(missing), file=sys.stderr)
-    raise SystemExit(1)
+if match:
+    total = int(match.group("total"))
+    stem = match.group("stem")
+    missing = [
+        f"{stem}-{index:05d}-of-{total:05d}.gguf"
+        for index in range(1, total + 1)
+        if not (path.parent / f"{stem}-{index:05d}-of-{total:05d}.gguf").is_file()
+    ]
+    if missing:
+        print("Split GGUF is missing: " + ", ".join(missing), file=sys.stderr)
+        raise SystemExit(1)
+    first = path.parent / f"{stem}-00001-of-{total:05d}.gguf"
+    if first.is_file():
+        path = first
+print(path)
 PY
+)"
+if [[ -n "${LLAMA_MMPROJ:-}" && "${LLAMA_MMPROJ}" != /* && -f "$(dirname "$LLAMA_MODEL")/${LLAMA_MMPROJ}" ]]; then
+  LLAMA_MMPROJ="$(dirname "$LLAMA_MODEL")/${LLAMA_MMPROJ}"
+fi
 ARGS=(
   --host "${LLAMA_HOST:-127.0.0.1}"
   --port "${LLAMA_PORT:-5002}"

@@ -3874,9 +3874,26 @@ if [[ ! -d "$DEST_LLAMA/.git" ]]; then
     run_quiet git clone --depth 1 https://github.com/ggml-org/llama.cpp.git "$DEST_LLAMA" || true
   fi
 fi
+llama_pulled=0
+if [[ "$UPDATE_MODE" -eq 1 && -d "$DEST_LLAMA/.git" ]]; then
+  llama_old="$(git -C "$DEST_LLAMA" rev-parse HEAD 2>/dev/null || true)"
+  if [[ "$(git -C "$DEST_LLAMA" rev-parse --is-shallow-repository 2>/dev/null || true)" == "true" ]]; then
+    run_quiet git -C "$DEST_LLAMA" fetch --depth 1 origin master || true
+    run_quiet git -C "$DEST_LLAMA" checkout -q --detach FETCH_HEAD || true
+  else
+    run_quiet git -C "$DEST_LLAMA" pull --ff-only || true
+  fi
+  llama_new="$(git -C "$DEST_LLAMA" rev-parse HEAD 2>/dev/null || true)"
+  if [[ -n "$llama_old" && -n "$llama_new" && "$llama_old" != "$llama_new" ]]; then
+    llama_pulled=1
+    echo "llama.cpp updated ${llama_old:0:7} -> ${llama_new:0:7}; rebuilding llama-server." >> "$INSTALL_LOG"
+  fi
+fi
 llama_bin="$(llama_server_path || true)"
 llama_need_build=0
 if [[ -z "$llama_bin" ]]; then
+  llama_need_build=1
+elif [[ "$llama_pulled" -eq 1 ]]; then
   llama_need_build=1
 elif ! llama_has_gpu_backend "$llama_bin"; then
   if find_nvcc >/dev/null || llama_vulkan_ok; then

@@ -9,12 +9,15 @@ from types import SimpleNamespace
 from unittest import mock
 
 from common.gguf_files import (
+    first_gguf_shard_path,
     folder_gguf_report,
     gguf_file_rows,
     incomplete_gguf_message,
     missing_gguf_shards,
     parse_gguf_shard,
+    resolve_mmproj_file,
     select_gguf_download_paths,
+    select_local_gguf_weight,
 )
 from ui.models import inspect_repo, search_models
 from ui.modelscope import search_modelscope
@@ -40,6 +43,25 @@ class GgufShardTests(unittest.TestCase):
             report = folder_gguf_report(folder)
             self.assertTrue(report["complete"])
             self.assertEqual(report["missing_shards"], [])
+
+    def test_select_local_weight_uses_first_shard_even_when_later_is_larger(self):
+        with tempfile.TemporaryDirectory() as raw:
+            folder = Path(raw)
+            first = folder / "Qwen4-Q4_K_M-00001-of-00003.gguf"
+            second = folder / "Qwen4-Q4_K_M-00002-of-00003.gguf"
+            third = folder / "Qwen4-Q4_K_M-00003-of-00003.gguf"
+            mmproj = folder / "mmproj-Qwen4-Q8_0.gguf"
+            first.write_bytes(b"meta")
+            second.write_bytes(b"x" * 80)
+            third.write_bytes(b"y" * 20)
+            mmproj.write_bytes(b"clip")
+            picked = select_local_gguf_weight(folder.glob("*.gguf"), hint=folder.name)
+            self.assertEqual(picked, first)
+            self.assertEqual(first_gguf_shard_path(second), first)
+            self.assertEqual(
+                resolve_mmproj_file(first, mmproj.name),
+                str(mmproj.resolve()),
+            )
 
     def test_incomplete_folder_message(self):
         with tempfile.TemporaryDirectory() as raw:
@@ -201,6 +223,27 @@ class LlamaStartGuardTests(unittest.TestCase):
                     llama_runtime.start_llama_if_needed(first)
             self.assertIn("00002-of-00002", str(caught.exception))
             stop.assert_called()
+
+    def test_start_rewrites_later_shard_to_first(self):
+        from common import llama_runtime
+
+        with tempfile.TemporaryDirectory() as raw:
+            folder = Path(raw)
+            first = folder / "m-00001-of-00002.gguf"
+            second = folder / "m-00002-of-00002.gguf"
+            first.write_bytes(b"aa")
+            second.write_bytes(b"bbbb")
+            with (
+                mock.patch.object(llama_runtime, "llama_up", return_value=True),
+                mock.patch.object(llama_runtime, "llama_launch_matches", return_value=True),
+                mock.patch.object(llama_runtime, "read_llama_runtime", return_value={}),
+                mock.patch.object(
+                    llama_runtime, "write_llama_runtime", return_value={}
+                ) as write,
+            ):
+                llama_runtime.start_llama_if_needed(second)
+            write.assert_called()
+            self.assertEqual(write.call_args.args[0], first)
 
     def test_systemd_failure_stops_restart_loop(self):
         from common import llama_runtime

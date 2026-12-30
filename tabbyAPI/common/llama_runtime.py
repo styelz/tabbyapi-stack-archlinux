@@ -243,6 +243,10 @@ def write_llama_runtime(
     mmproj: Optional[str] = None,
     chat_template: Optional[str] = None,
 ) -> dict[str, Any]:
+    from common.gguf_files import first_gguf_shard_path, resolve_mmproj_file
+
+    model_path = first_gguf_shard_path(Path(model_path))
+    mmproj = resolve_mmproj_file(model_path, mmproj) or None
     flags = llama_launch_flags(
         model_path, n_gpu_layers=n_gpu_layers, max_seq_len=max_seq_len
     )
@@ -550,8 +554,15 @@ def start_llama_if_needed(
     path = Path(model_path)
     if not path.exists():
         raise SystemExit(f"GGUF missing: {path}")
-    from common.gguf_files import folder_gguf_report, incomplete_gguf_message
+    from common.gguf_files import (
+        first_gguf_shard_path,
+        folder_gguf_report,
+        incomplete_gguf_message,
+        resolve_mmproj_file,
+    )
 
+    path = first_gguf_shard_path(path)
+    mmproj = resolve_mmproj_file(path, mmproj) or None
     report = folder_gguf_report(path.parent if path.is_file() else path)
     if report["missing_shards"]:
         stop_llama()

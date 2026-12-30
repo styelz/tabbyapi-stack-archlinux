@@ -60,7 +60,7 @@ Administrators can turn **Safe Mode** on or off for a model on the **Models** pa
 
 Safe Mode is a chat/tool policy, not a weight sandbox. It does not isolate model loading, native parsers, or the operating system. Prompt text and the chat template cannot turn it off.
 
-A split GGUF needs every shard in the same folder (`…-00001-of-00002.gguf` plus `…-00002-of-00002.gguf`). The Models download page lists those Hugging Face or ModelScope file locations. If a shard is missing, the folder stays Incomplete and llama.cpp stops instead of restarting in a loop.
+A split GGUF needs every shard in the same folder (`…-00001-of-00002.gguf` plus `…-00002-of-00002.gguf`). llama.cpp loads that set from the first shard, even when a later shard is the largest file. The Models download page lists those Hugging Face or ModelScope file locations. If a shard is missing, the folder stays Incomplete and llama.cpp stops instead of restarting in a loop.
 
 When Safe Mode is on for the loaded model:
 

@@ -150,14 +150,12 @@ def resolve_gguf_path(folder_name: str, models_dir: Path | None = None) -> Path 
     files = _gguf_in(path) or _gguf_named(base, folder_name)
     if not files:
         return None
-    if len(files) == 1:
-        return files[0]
-    named = [item for item in files if item.stem.lower() == Path(folder_name).stem.lower()]
-    if named:
-        return named[0]
-    weights = [item for item in files if "mmproj" not in item.name.lower()]
-    pool = weights or files
-    return max(pool, key=lambda item: item.stat().st_size if item.is_file() else 0)
+    from common.gguf_files import first_gguf_shard_path, select_local_gguf_weight
+
+    picked = select_local_gguf_weight(files, hint=folder_name)
+    if picked is None:
+        return None
+    return first_gguf_shard_path(picked)
 
 
 def profile_model_folder(model_name: str, models_dir: Path | None = None) -> str | None:

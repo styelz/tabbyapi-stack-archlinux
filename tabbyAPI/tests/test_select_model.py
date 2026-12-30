@@ -293,6 +293,29 @@ class GgufProfileTests(unittest.TestCase):
                     select_model.model_folder_ready("weights.gguf", models_dir=models)
                 )
 
+    def test_split_gguf_resolves_to_first_shard(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            models = root / "models"
+            folder = models / "Qwen4-GGUF"
+            folder.mkdir(parents=True)
+            first = folder / "Qwen4-Q4_K_M-00001-of-00003.gguf"
+            (folder / "Qwen4-Q4_K_M-00002-of-00003.gguf").write_bytes(b"x" * 80)
+            first.write_bytes(b"meta")
+            (folder / "Qwen4-Q4_K_M-00003-of-00003.gguf").write_bytes(b"y" * 20)
+            (folder / "mmproj-Qwen4.gguf").write_bytes(b"clip")
+            with mock.patch.object(select_model, "ROOT", root):
+                self.assertEqual(
+                    select_model.resolve_gguf_path("Qwen4-GGUF", models_dir=models),
+                    first,
+                )
+                self.assertEqual(
+                    select_model.resolve_gguf_path(
+                        "Qwen4-Q4_K_M-00002-of-00003.gguf", models_dir=models
+                    ),
+                    first,
+                )
+
     def test_profile_backend_and_apply_skips_config_yml(self):
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)

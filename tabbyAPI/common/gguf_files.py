@@ -25,6 +25,87 @@ def parse_gguf_shard(name: str) -> tuple[str, int, int] | None:
     return match.group("stem"), int(match.group("index")), int(match.group("total"))
 
 
+def first_gguf_shard_path(path: Path) -> Path:
+    """llama.cpp must open shard 00001; later splits are often the largest file."""
+    parsed = parse_gguf_shard(path.name)
+    if not parsed:
+        return path
+    stem, _index, total = parsed
+    candidate = path.with_name(f"{stem}-00001-of-{total:05d}.gguf")
+    if candidate.is_file():
+        return candidate
+    if path.parent.is_dir():
+        for sibling in path.parent.glob("*.gguf"):
+            other = parse_gguf_shard(sibling.name)
+            if (
+                other
+                and other[0].lower() == stem.lower()
+                and other[1] == 1
+                and other[2] == total
+            ):
+                return sibling
+    return path
+
+
+def resolve_mmproj_file(model_path: Path | str, mmproj: str | Path | None) -> str:
+    """Turn a profile mmproj filename into a path beside the GGUF."""
+    raw = str(mmproj or "").strip()
+    if not raw:
+        return ""
+    given = Path(raw)
+    if given.is_file():
+        return str(given.resolve())
+    parent = Path(model_path)
+    folder = parent.parent if parent.is_file() or parent.suffix.lower() == ".gguf" else parent
+    beside = folder / given.name
+    if beside.is_file():
+        return str(beside.resolve())
+    return raw
+
+
+def _gguf_group_size(members: Iterable[Path]) -> int:
+    total = 0
+    for item in members:
+        try:
+            if item.is_file():
+                total += int(item.stat().st_size)
+        except OSError:
+            continue
+    return total
+
+
+def select_local_gguf_weight(files: Iterable[Path], hint: str = "") -> Path | None:
+    """Pick one weight file from a folder, preferring the first split shard."""
+    pool = [Path(item) for item in files if Path(item).suffix.lower() == ".gguf"]
+    weights = [item for item in pool if not is_mmproj_name(item.name)] or pool
+    if not weights:
+        return None
+    groups: dict[str, list[Path]] = {}
+    for item in weights:
+        parsed = parse_gguf_shard(item.name)
+        key = parsed[0].lower() if parsed else item.name.lower()
+        groups.setdefault(key, []).append(item)
+    hint_name = Path(str(hint or "")).name.lower()
+    hint_stem = Path(hint_name).stem.lower() if hint_name else ""
+    chosen: list[Path] | None = None
+    if hint_name:
+        for members in groups.values():
+            if any(
+                item.name.lower() == hint_name or item.stem.lower() == hint_stem
+                for item in members
+            ):
+                chosen = members
+                break
+    if chosen is None:
+        chosen = max(groups.values(), key=_gguf_group_size)
+    for item in chosen:
+        parsed = parse_gguf_shard(item.name)
+        if parsed and parsed[1] == 1:
+            return item
+    picked = max(chosen, key=lambda item: item.stat().st_size if item.is_file() else 0)
+    return first_gguf_shard_path(picked)
+
+
 def gguf_file_rows(
     files: Iterable[dict[str, Any]],
     *,
