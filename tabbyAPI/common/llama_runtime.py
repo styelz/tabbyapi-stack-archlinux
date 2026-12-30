@@ -425,8 +425,11 @@ def llama_unit_active() -> bool:
         return False
     from common.gpu_mode import systemctl_user
 
-    result = systemctl_user("is-active", "--quiet", "llamacpp", capture_output=True)
-    return result.returncode == 0
+    result = systemctl_user("is-active", "llamacpp", capture_output=True, text=True)
+    state = str(getattr(result, "stdout", "") or "").strip()
+    # Restart=on-failure leaves the unit in activating/auto-restart. Treat that
+    # as still occupying the GPU so stop_llama() can break a crash loop.
+    return state in {"active", "activating", "reloading"}
 
 
 def stop_llama_via_systemd() -> bool:
@@ -547,6 +550,12 @@ def start_llama_if_needed(
     path = Path(model_path)
     if not path.exists():
         raise SystemExit(f"GGUF missing: {path}")
+    from common.gguf_files import folder_gguf_report, incomplete_gguf_message
+
+    report = folder_gguf_report(path.parent if path.is_file() else path)
+    if report["missing_shards"]:
+        stop_llama()
+        raise SystemExit(incomplete_gguf_message(path.parent if path.is_file() else path))
     previous = read_llama_runtime()
     runtime = write_llama_runtime(
         path,
@@ -570,9 +579,11 @@ def start_llama_if_needed(
         if _wait_llama_healthy(timeout):
             print("  llama-server is up")
             return
-        print("  systemd llama-server did not become healthy; trying a direct start")
-        if llama_pids():
-            kill_llama_process()
+        print("  systemd llama-server did not become healthy; stopping the unit")
+        stop_llama()
+        raise SystemExit(
+            f"llama-server did not start ({path.name}). See {log_path} and journalctl --user -u llamacpp"
+        )
     log_path.parent.mkdir(parents=True, exist_ok=True)
     log = log_path.open("a", encoding="utf-8")
     cmd = llama_argv(
@@ -591,4 +602,5 @@ def start_llama_if_needed(
     if _wait_llama_healthy(timeout):
         print("  llama-server is up")
         return
+    stop_llama()
     raise SystemExit(f"llama-server did not start within {timeout:.0f}s. See {log_path}")

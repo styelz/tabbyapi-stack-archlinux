@@ -4,7 +4,7 @@ function mountModels(root) {
       <div class="page-head">
         <div>
           <h1>Models</h1>
-          <p class="page-sub">Library on this host, and Hugging Face search.</p>
+          <p class="page-sub">Library on this host, Hugging Face, Alibaba Qwen, and ModelScope.</p>
         </div>
         <div class="page-actions">
           <button type="button" class="btn" id="models-refresh">Refresh</button>
@@ -49,6 +49,11 @@ function mountModels(root) {
           </div>
           <form class="models-search" id="models-search-form">
             <input id="models-q" type="search" placeholder="Search Hugging Face or paste org/repo" autocomplete="off" />
+            <div class="range-bar models-source" role="group" aria-label="Source">
+              <button type="button" class="range-seg is-active" data-source="hf">Hugging Face</button>
+              <button type="button" class="range-seg" data-source="alibaba">Alibaba Qwen</button>
+              <button type="button" class="range-seg" data-source="modelscope">ModelScope</button>
+            </div>
             <div class="range-bar models-format" role="group" aria-label="Format">
               <button type="button" class="range-seg is-active" data-format="exl3">EXL3</button>
               <button type="button" class="range-seg" data-format="exl2">EXL2</button>
@@ -78,6 +83,7 @@ function mountModels(root) {
   const searchForm = root.querySelector("#models-search-form");
   const queryInput = root.querySelector("#models-q");
   let format = "exl3";
+  let source = "hf";
   let pollTimer = 0;
   let hideTimer = 0;
   let paused = false;
@@ -282,7 +288,11 @@ function mountModels(root) {
     llms.forEach((llm) => {
       const key = llm.folder || llm.id;
       if (llm.catalog_id || seen.has(key)) return;
-      rows.push(Object.assign({}, llm, { installed: true, catalog_id: null }));
+      rows.push(Object.assign({}, llm, {
+        installed: llm.installed !== false && !llm.partial,
+        partial: Boolean(llm.partial),
+        catalog_id: null,
+      }));
     });
 
     rows.sort((a, b) => {
@@ -403,7 +413,10 @@ function mountModels(root) {
         const badges = [];
         if (row.loaded) badges.push('<span class="models-badge is-on">Loaded</span>');
         else if (row.installed) badges.push('<span class="models-badge is-on">Installed</span>');
-        if (row.partial) badges.push('<span class="models-badge">Incomplete</span>');
+        if (row.partial) badges.push('<span class="models-badge is-warn">Incomplete</span>');
+        if (row.missing_shards && row.missing_shards.length) {
+          badges.push(`<span class="muted">missing ${TabbyUI.escapeHtml(row.missing_shards.join(", "))}</span>`);
+        }
         if (row.profile && row.installed && row.kind === "llm") {
           badges.push(
             `<button type="button" class="models-alias-btn" title="Edit display and short names" data-alias="${TabbyUI.escapeHtml(row.profile)}" data-pretty="${TabbyUI.escapeHtml(row.pretty || row.label || "")}" data-folder="${TabbyUI.escapeHtml(row.folder || row.id)}">${TabbyUI.escapeHtml(row.profile)}</button>`
@@ -472,6 +485,8 @@ function mountModels(root) {
             : '<span class="models-badge is-warn">not EXL/GGUF</span>'
         );
         if (row.gated) badges.push('<span class="models-badge is-warn">gated</span>');
+        if (row.source === "modelscope") badges.push('<span class="models-badge">ModelScope</span>');
+        if (row.source === "alibaba") badges.push('<span class="models-badge">Alibaba Qwen</span>');
         const meta = [];
         if (row.downloads) meta.push(`${Number(row.downloads).toLocaleString()} downloads`);
         if (row.likes) meta.push(`${Number(row.likes).toLocaleString()} likes`);
@@ -561,6 +576,9 @@ function mountModels(root) {
     const vramNote = tight.length && vramGb
       ? `<p class="muted">This GPU has ${vramGb} GB. Revisions larger than that will not load.</p>`
       : "";
+    const hub = data.hub_url
+      ? `<p class="muted">Hub: <a href="${TabbyUI.escapeHtml(data.hub_url)}" target="_blank" rel="noreferrer">${TabbyUI.escapeHtml(data.hub_url)}</a></p>`
+      : "";
     const revRows = revs
       .map((rev) => {
         const name = TabbyUI.escapeHtml(rev.name);
@@ -570,11 +588,30 @@ function mountModels(root) {
         const vramBadge = rev.vram_badge
           ? `<div class="models-sub"><span class="models-badge is-warn">${TabbyUI.escapeHtml(rev.vram_badge)}</span></div>`
           : "";
+        const missing = Array.isArray(rev.missing_shards) ? rev.missing_shards : [];
+        const missNote = missing.length
+          ? `<div class="models-sub"><span class="models-badge is-warn">missing ${TabbyUI.escapeHtml(missing.join(", "))}</span></div>`
+          : "";
+        const ggufFiles = Array.isArray(rev.gguf_files) ? rev.gguf_files : [];
+        const fileLines = ggufFiles
+          .map((file) => {
+            const loc = TabbyUI.escapeHtml(file.path || file.name || "");
+            const href = file.url ? TabbyUI.escapeHtml(file.url) : "";
+            const sz = file.size_bytes != null ? TabbyUI.formatBytes(file.size_bytes) : "";
+            const shard = file.shard_total
+              ? ` shard ${file.shard_index}/${file.shard_total}`
+              : "";
+            const label = href
+              ? `<a href="${href}" target="_blank" rel="noreferrer"><code>${loc}</code></a>`
+              : `<code>${loc}</code>`;
+            return `<div class="muted models-sub">${label}${shard}${sz ? " · " + TabbyUI.escapeHtml(sz) : ""}</div>`;
+          })
+          .join("");
         return `<tr>
-          <td><code>${name}</code>${files ? `<div class="muted models-sub">${files}</div>` : ""}</td>
+          <td><code>${name}</code>${files ? `<div class="muted models-sub">${files}</div>` : ""}${missNote}${fileLines}</td>
           <td class="num">${TabbyUI.escapeHtml(size)}${vramBadge}</td>
           <td class="models-actions">
-            <button type="button" class="btn primary" data-hf="${id}" data-rev="${name}" data-size="${rev.size_bytes || ""}" ${disabled}>Download</button>
+            <button type="button" class="btn primary" data-hf="${id}" data-rev="${name}" data-size="${rev.size_bytes || ""}" data-source="${TabbyUI.escapeHtml(data.source || source)}" ${disabled}>Download</button>
           </td>
         </tr>`;
       })
@@ -589,6 +626,7 @@ function mountModels(root) {
       </div>
       ${note}
       ${vramNote}
+      ${hub}
       <label class="models-alias-field">
         <span>Display name</span>
         <input id="models-hf-pretty" type="text" maxlength="80" placeholder="Shown in the model list" autocomplete="off" spellcheck="true" value="${TabbyUI.escapeHtml((data && data.suggested_pretty) || "")}" />
@@ -685,7 +723,9 @@ function mountModels(root) {
     setHitOpen(target, true);
     slot.hidden = false;
     slot.innerHTML = `<p class="muted">Loading files…</p>`;
-    const data = await TabbyUI.api(`models/repo?id=${encodeURIComponent(repoId)}`);
+    const data = await TabbyUI.api(
+      `models/repo?id=${encodeURIComponent(repoId)}&source=${encodeURIComponent(source)}`
+    );
     if (seq !== repoSeq || !target.isConnected) return;
     paintRepo(data, target);
   }
@@ -918,7 +958,8 @@ function mountModels(root) {
       rememberAliasFrom(resultsEl);
       try {
         await beginDownload({
-          kind: "hf",
+          kind: (download.getAttribute("data-source") || source) === "modelscope" ? "modelscope" : "hf",
+          source: download.getAttribute("data-source") || source,
           repo_id: download.getAttribute("data-hf"),
           revision: download.getAttribute("data-rev"),
           size_bytes: size ? Number(size) : null,
@@ -945,12 +986,12 @@ function mountModels(root) {
   searchForm.addEventListener("submit", async (event) => {
     event.preventDefault();
     const q = String(queryInput.value || "").trim();
-    if (!q) return;
+    if (!q && source === "hf") return;
     showError("");
     resultsEl.innerHTML = `<p class="muted">Searching…</p>`;
     try {
       const data = await TabbyUI.api(
-        `models/search?q=${encodeURIComponent(q)}&format=${encodeURIComponent(format)}`
+        `models/search?q=${encodeURIComponent(q)}&format=${encodeURIComponent(format)}&source=${encodeURIComponent(source)}`
       );
       paintResults(data);
       const exact = data.results && data.results.length === 1 && /[\/]/.test(q);
@@ -970,6 +1011,22 @@ function mountModels(root) {
     root.querySelectorAll(".models-format .range-seg").forEach((el) => {
       el.classList.toggle("is-active", el === btn);
     });
+  });
+
+  root.querySelector(".models-source").addEventListener("click", (event) => {
+    const btn = event.target.closest("[data-source]");
+    if (!btn) return;
+    source = btn.getAttribute("data-source") || "hf";
+    root.querySelectorAll(".models-source .range-seg").forEach((el) => {
+      el.classList.toggle("is-active", el === btn);
+    });
+    if (source === "modelscope") {
+      queryInput.placeholder = "Search ModelScope or paste org/repo";
+    } else if (source === "alibaba") {
+      queryInput.placeholder = "Search Alibaba Qwen on Hugging Face";
+    } else {
+      queryInput.placeholder = "Search Hugging Face or paste org/repo";
+    }
   });
 
   root.querySelector("#models-refresh").addEventListener("click", async () => {

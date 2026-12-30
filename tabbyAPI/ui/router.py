@@ -371,6 +371,12 @@ async def apply_gpu_mode(token: str) -> dict:
     from common.phrase_switch import switch_lock_held, switch_lock_name
 
     if mode == "llama" and not llama:
+        try:
+            from common.llama_runtime import stop_llama
+
+            stop_llama()
+        except Exception:
+            pass
         raise HTTPException(500, f"llama.cpp did not become ready ({name})")
     if mode == "llm" and not tabby:
         if switch_lock_held() and switch_lock_name() == "restart":
@@ -435,12 +441,13 @@ async def ui_models(_admin: str = Depends(require_ui_admin)):
 async def ui_models_search(
     q: str = "",
     fmt: str = Query("exl3", alias="format"),
+    source: str = "hf",
     _admin: str = Depends(require_ui_admin),
 ):
     from ui.models import ModelsError, search_models
 
     try:
-        return await asyncio.to_thread(search_models, q, fmt)
+        return await asyncio.to_thread(lambda: search_models(q, fmt, source=source))
     except ModelsError as exc:
         _models_http(exc)
 
@@ -450,13 +457,14 @@ async def ui_models_repo(
     repo: str = Query("", alias="id"),
     repo_id: str = "",
     revision: str | None = None,
+    source: str = "hf",
     _admin: str = Depends(require_ui_admin),
 ):
     from ui.models import ModelsError, inspect_repo
 
     target = (repo or repo_id or "").strip()
     try:
-        return await asyncio.to_thread(inspect_repo, target, revision)
+        return await asyncio.to_thread(lambda: inspect_repo(target, revision, source=source))
     except ModelsError as exc:
         _models_http(exc)
 

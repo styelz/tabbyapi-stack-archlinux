@@ -458,6 +458,10 @@ def switch_to_llama(
             chat_template=model_cfg.get("chat_template") or None,
         )
     except Exception:
+        try:
+            stop_llama()
+        except Exception:
+            pass
         write_mode("idle", profile=name)
         raise
     elapsed = time.time() - started

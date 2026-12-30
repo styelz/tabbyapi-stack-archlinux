@@ -141,6 +141,10 @@ class ParseAndFilterTests(unittest.TestCase):
             parse_repo_id("https://huggingface.co/turboderp/Qwen3.5-9B-exl3"),
             "turboderp/Qwen3.5-9B-exl3",
         )
+        self.assertEqual(
+            parse_repo_id("https://www.modelscope.cn/models/Qwen/Qwen3-0.6B-GGUF"),
+            "Qwen/Qwen3-0.6B-GGUF",
+        )
         self.assertIsNone(parse_repo_id("just words"))
         self.assertIsNone(parse_repo_id("org/repo/extra"))
 

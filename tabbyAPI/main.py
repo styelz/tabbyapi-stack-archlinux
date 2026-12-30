@@ -106,9 +106,21 @@ async def _restore_gpu_owner() -> bool:
         await _start_llama_profile(name)
     except (Exception, SystemExit) as exc:
         logger.error(f"llama-server did not start ({name}): {exc}")
+        try:
+            from common.llama_runtime import stop_llama
+
+            stop_llama()
+        except Exception:
+            pass
         return False
     if not llama_up():
         logger.error(f"llama-server did not become ready ({name})")
+        try:
+            from common.llama_runtime import stop_llama
+
+            stop_llama()
+        except Exception:
+            pass
         return False
     return True
 
@@ -173,6 +185,12 @@ async def _reclaim_idle_gpu() -> str:
         if await _restore_gpu_owner() and llama_up():
             return "ready"
         logger.warning("llama.cpp is not up. Loading the last EXL model.")
+        try:
+            from common.llama_runtime import stop_llama
+
+            stop_llama()
+        except Exception:
+            pass
         from select_model import last_exl_profile
 
         profile = last_exl_profile()

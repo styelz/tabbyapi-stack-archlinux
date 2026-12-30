@@ -5821,6 +5821,8 @@ figure.shot .open { display: block; }
 @media (max-width: 720px) {
   .users-form { grid-template-columns: 1fr; }
   .models-search { grid-template-columns: 1fr; }
+  .models-source,
+  .models-format { width: 100%; }
 }
 
 #page-models.is-active {
@@ -6014,10 +6016,17 @@ figure.shot .open { display: block; }
   border-bottom: 1px solid var(--line);
 }
 .models-search {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto auto;
+  display: flex;
+  flex-wrap: wrap;
   gap: 0.5rem;
   align-items: center;
+}
+.models-search input {
+  flex: 1 1 12rem;
+}
+.models-source,
+.models-format {
+  max-width: 100%;
 }
 .models-search input {
   width: 100%;

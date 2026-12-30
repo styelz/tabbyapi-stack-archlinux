@@ -34,6 +34,11 @@ HF_URL_RE = re.compile(
     r"(?:https?://)?(?:www\.)?huggingface\.co/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)",
     re.IGNORECASE,
 )
+MODELSCOPE_URL_RE = re.compile(
+    r"(?:https?://)?(?:www\.)?modelscope\.cn/(?:models/)?([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)",
+    re.IGNORECASE,
+)
+SEARCH_SOURCES = frozenset({"hf", "alibaba", "modelscope"})
 REPO_ID_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 QUANT_REV_RE = re.compile(r"(bpw|exl\d|exllama)", re.IGNORECASE)
 ALIAS_RE = re.compile(r"^[a-z][a-z0-9](?:[a-z0-9.-]{0,30}[a-z0-9])?$")
@@ -397,9 +402,16 @@ def parse_repo_id(raw: str) -> str | None:
     match = HF_URL_RE.search(text)
     if match:
         return match.group(1)
+    match = MODELSCOPE_URL_RE.search(text)
+    if match:
+        return match.group(1)
     trimmed = text.strip().strip("/")
     if trimmed.lower().startswith("huggingface.co/"):
         trimmed = trimmed.split("/", 1)[1]
+    if trimmed.lower().startswith("modelscope.cn/"):
+        trimmed = trimmed.split("/", 1)[1]
+        if trimmed.lower().startswith("models/"):
+            trimmed = trimmed.split("/", 1)[1]
     if REPO_ID_RE.match(trimmed):
         return trimmed
     return None
@@ -574,7 +586,16 @@ def _hf_api(token: str | None = None):
     return HfApi(token=token if token is not None else hf_token())
 
 
-def _list_models(api, query: str, fmt: str, limit: int) -> tuple[Any, bool]:
+def normalize_source(source: str | None) -> str:
+    key = str(source or "hf").strip().lower()
+    if key in {"alibaba", "qwen", "aliyun"}:
+        return "alibaba"
+    if key in {"modelscope", "ms", "alibaba-modelscope"}:
+        return "modelscope"
+    return "hf"
+
+
+def _list_models(api, query: str, fmt: str, limit: int, author: str = "") -> tuple[Any, bool]:
     """Search the Hub for EXL2/EXL3 repos. `direction` is gone in recent huggingface_hub."""
     kwargs: dict[str, Any] = {
         "search": query,
@@ -582,6 +603,8 @@ def _list_models(api, query: str, fmt: str, limit: int) -> tuple[Any, bool]:
         "limit": limit,
         "filter": fmt,
     }
+    if author:
+        kwargs["author"] = author
     try:
         return api.list_models(**kwargs), True
     except TypeError:
@@ -590,12 +613,23 @@ def _list_models(api, query: str, fmt: str, limit: int) -> tuple[Any, bool]:
             return api.list_models(**kwargs), False
         except TypeError:
             kwargs.pop("limit", None)
+            kwargs.pop("author", None)
             return api.list_models(**kwargs), False
 
 
-def search_models(query: str, fmt: str = "exl3", hf_api=None, limit: int = SEARCH_LIMIT) -> dict:
+def search_models(
+    query: str,
+    fmt: str = "exl3",
+    hf_api=None,
+    limit: int = SEARCH_LIMIT,
+    source: str = "hf",
+    modelscope_fetch=None,
+) -> dict:
     fmt = normalize_format(fmt)
+    source = normalize_source(source)
     q = str(query or "").strip()
+    if source == "modelscope":
+        return _search_modelscope(q, fmt, limit=limit, fetch=modelscope_fetch)
     exact = parse_repo_id(q)
     api = hf_api or _hf_api()
     results: list[dict] = []
@@ -612,20 +646,32 @@ def search_models(query: str, fmt: str = "exl3", hf_api=None, limit: int = SEARC
             if fmt == "gguf"
             else (is_exllama_compatible(repo_id, tags) and not is_gguf_only(repo_id, tags))
         )
-        results.append(_model_card(info, repo_id, tags, compatible))
+        card = _model_card(info, repo_id, tags, compatible)
+        card["source"] = source
+        results.append(card)
         return {
             "ok": True,
             "query": q,
             "format": fmt,
+            "source": source,
             "results": results,
             "has_token": bool(hf_token()),
         }
 
-    if len(q) < 2:
-        return {"ok": True, "query": q, "format": fmt, "results": [], "has_token": bool(hf_token())}
+    if source != "alibaba" and len(q) < 2:
+        return {
+            "ok": True,
+            "query": q,
+            "format": fmt,
+            "source": source,
+            "results": [],
+            "has_token": bool(hf_token()),
+        }
 
+    search_q = q if q else ("Qwen" if source == "alibaba" else q)
+    author = "Qwen" if source == "alibaba" else ""
     try:
-        listing, used_filter = _list_models(api, q, fmt, limit)
+        listing, used_filter = _list_models(api, search_q, fmt, limit, author=author)
     except Exception as exc:
         message, status, _gated = _hf_http_error_message(exc)
         raise ModelsError(message, status) from exc
@@ -641,15 +687,53 @@ def search_models(query: str, fmt: str = "exl3", hf_api=None, limit: int = SEARC
             continue
         if not used_filter and not matches_format(repo_id, tags, fmt):
             continue
-        results.append(_model_card(info, repo_id, tags, True))
+        card = _model_card(info, repo_id, tags, True)
+        card["source"] = source
+        results.append(card)
         if len(results) >= 24:
             break
     return {
         "ok": True,
         "query": q,
         "format": fmt,
+        "source": source,
         "results": results,
         "has_token": bool(hf_token()),
+    }
+
+
+def _search_modelscope(query: str, fmt: str, limit: int, fetch=None) -> dict:
+    from ui.modelscope import ModelScopeError, search_modelscope
+
+    q = str(query or "").strip() or "Qwen"
+    try:
+        rows = search_modelscope(q, owner="", limit=limit, fetch=fetch)
+    except ModelScopeError as exc:
+        raise ModelsError(str(exc), exc.status) from exc
+    results = []
+    for row in rows:
+        repo_id = row["id"]
+        tags = list(row.get("tags") or [])
+        if fmt != "gguf" and is_gguf_only(repo_id, tags):
+            continue
+        if fmt == "gguf" and not is_gguf_compatible(repo_id, tags):
+            continue
+        compatible = (
+            is_gguf_compatible(repo_id, tags)
+            if fmt == "gguf"
+            else (is_exllama_compatible(repo_id, tags) and not is_gguf_only(repo_id, tags))
+        )
+        row["compatible"] = compatible
+        results.append(row)
+        if len(results) >= 24:
+            break
+    return {
+        "ok": True,
+        "query": query,
+        "format": fmt,
+        "source": "modelscope",
+        "results": results,
+        "has_token": False,
     }
 
 
@@ -681,22 +765,28 @@ def _is_quant_revision(name: str) -> bool:
     return bool(QUANT_REV_RE.search(text))
 
 
-def _revision_size(api, repo_id: str, revision: str) -> tuple[int | None, int]:
+def _revision_files(api, repo_id: str, revision: str) -> list[dict[str, Any]]:
     info = api.model_info(repo_id, revision=revision, files_metadata=True)
     siblings = list(getattr(info, "siblings", None) or [])
-    total = 0
-    known = False
-    files = 0
+    rows = []
     for sibling in siblings:
         name = str(getattr(sibling, "rfilename", None) or getattr(sibling, "path", None) or "")
         if not name or name.endswith("/"):
             continue
-        files += 1
-        size = getattr(sibling, "size", None)
+        rows.append({"path": name, "size": getattr(sibling, "size", None)})
+    return rows
+
+
+def _revision_size(api, repo_id: str, revision: str) -> tuple[int | None, int]:
+    files = _revision_files(api, repo_id, revision)
+    total = 0
+    known = False
+    for item in files:
+        size = item.get("size")
         if size is not None:
             known = True
             total += int(size)
-    return (total if known else None, files)
+    return (total if known else None, len(files))
 
 
 def gpu_vram_gb(vram_mib: int) -> int:
@@ -730,6 +820,8 @@ def inspect_repo(
     revision: str | None = None,
     hf_api=None,
     gpu: dict | None = None,
+    source: str = "hf",
+    modelscope_fetch=None,
 ) -> dict:
     parsed = parse_repo_id(repo_id)
     if not parsed:
@@ -737,6 +829,9 @@ def inspect_repo(
         parsed = text if REPO_ID_RE.match(text) else None
     if not parsed:
         raise ModelsError("repo id is required")
+    source = normalize_source(source)
+    if source == "modelscope":
+        return _inspect_modelscope(parsed, revision, gpu=gpu, fetch=modelscope_fetch)
     api = hf_api or _hf_api()
     if gpu is None:
         from common.switch_times import detect_gpu
@@ -766,19 +861,38 @@ def inspect_repo(
         chosen.insert(0, revision)
     chosen = chosen[:REVISION_SIZE_CAP]
 
+    from common.gguf_files import gguf_file_rows, missing_gguf_shards
+
     revisions = []
+    gguf_repo = is_gguf_only(parsed, tags) or is_gguf_compatible(parsed, tags)
     for name in chosen:
         size_bytes = None
         files = 0
+        file_rows: list[dict[str, Any]] = []
         try:
-            size_bytes, files = _revision_size(api, parsed, name)
+            raw_files = _revision_files(api, parsed, name)
+            files = len(raw_files)
+            known = False
+            total = 0
+            for item in raw_files:
+                if item.get("size") is not None:
+                    known = True
+                    total += int(item["size"])
+            size_bytes = total if known else None
+            file_rows = gguf_file_rows(
+                raw_files, repo_id=parsed, revision=name, source="hf"
+            )
         except Exception:
             size_bytes, files = None, 0
+        gguf_files = [row for row in file_rows if row.get("gguf")]
+        missing = missing_gguf_shards(row["name"] for row in gguf_files)
         revisions.append(
             {
                 "name": name,
                 "size_bytes": size_bytes,
                 "files": files,
+                "gguf_files": gguf_files if gguf_repo else [],
+                "missing_shards": missing,
                 **revision_vram_fit(size_bytes, vram_mib, offload=is_gguf_only(parsed, tags)),
             }
         )
@@ -801,6 +915,71 @@ def inspect_repo(
         "folder_name": hf_folder_name(parsed, revision or (chosen[0] if chosen else "main")),
         "suggested_pretty": _pretty_label(parsed) or parsed.rsplit("/", 1)[-1],
         "has_token": bool(hf_token()),
+        "source": source,
+        "hub_url": f"https://huggingface.co/{parsed}",
+    }
+
+
+def _inspect_modelscope(
+    repo_id: str,
+    revision: str | None,
+    gpu: dict | None,
+    fetch=None,
+) -> dict:
+    from common.gguf_files import gguf_file_rows, missing_gguf_shards
+    from ui.modelscope import ModelScopeError, list_modelscope_files
+
+    if gpu is None:
+        from common.switch_times import detect_gpu
+
+        gpu = detect_gpu()
+    vram_mib = int((gpu or {}).get("vram_mib") or 0)
+    rev = str(revision or "master").strip() or "master"
+    try:
+        raw_files = list_modelscope_files(repo_id, rev, fetch=fetch)
+    except ModelScopeError as exc:
+        raise ModelsError(str(exc), exc.status) from exc
+    tags = []
+    names = [str(item.get("path") or "") for item in raw_files]
+    if any(name.lower().endswith(".gguf") for name in names):
+        tags.append("gguf")
+    size_bytes = 0
+    known = False
+    for item in raw_files:
+        if item.get("size") is not None:
+            known = True
+            size_bytes += int(item["size"])
+    file_rows = gguf_file_rows(raw_files, repo_id=repo_id, revision=rev, source="modelscope")
+    gguf_files = [row for row in file_rows if row.get("gguf")]
+    missing = missing_gguf_shards(row["name"] for row in gguf_files)
+    gguf = bool(gguf_files)
+    compatible = gguf or is_exllama_compatible(repo_id, tags)
+    total = size_bytes if known else None
+    return {
+        "ok": True,
+        "id": repo_id,
+        "tags": tags,
+        "compatible": compatible,
+        "gguf_only": gguf,
+        "gated": False,
+        "private": False,
+        "revisions": [
+            {
+                "name": rev,
+                "size_bytes": total,
+                "files": len(raw_files),
+                "gguf_files": gguf_files,
+                "missing_shards": missing,
+                **revision_vram_fit(total, vram_mib, offload=gguf),
+            }
+        ],
+        "vram_mib": vram_mib,
+        "vram_gb": gpu_vram_gb(vram_mib),
+        "folder_name": hf_folder_name(repo_id, "main" if rev in {"master", "main"} else rev),
+        "suggested_pretty": _pretty_label(repo_id) or repo_id.rsplit("/", 1)[-1],
+        "has_token": False,
+        "source": "modelscope",
+        "hub_url": f"https://www.modelscope.cn/models/{repo_id}",
     }
 
 
@@ -931,6 +1110,10 @@ def library_llms(paths: ModelPaths | None = None, loaded: str | None = None) -> 
         gguf_files = list(child.glob("*.gguf"))
         if not (child / "config.json").is_file() and not gguf_files:
             continue
+        from common.gguf_files import folder_gguf_report
+
+        gguf_report = folder_gguf_report(child) if gguf_files else {}
+        incomplete_gguf = bool(gguf_files) and not gguf_report.get("complete", True)
         entry = profiles.get(child.name.lower()) or {}
         embed = is_embedding_folder(child.name)
         pretty = entry.get("pretty") or _pretty_label(child.name) or child.name
@@ -949,6 +1132,9 @@ def library_llms(paths: ModelPaths | None = None, loaded: str | None = None) -> 
                 "max_seq_len": entry.get("max_seq_len"),
                 "vision": entry.get("vision"),
                 "safe_mode": bool(entry.get("safe_mode")),
+                "installed": not incomplete_gguf,
+                "partial": incomplete_gguf,
+                "missing_shards": list(gguf_report.get("missing_shards") or []),
             }
         )
     return rows
@@ -1042,8 +1228,11 @@ def start_download(
 ) -> dict:
     p = paths or default_paths()
     kind = str((body or {}).get("kind") or "").strip().lower()
-    if kind not in ("catalog", "hf"):
-        raise ModelsError("kind must be catalog or hf")
+    source = normalize_source((body or {}).get("source"))
+    if kind == "modelscope" or source == "modelscope":
+        kind = "modelscope"
+    if kind not in ("catalog", "hf", "modelscope"):
+        raise ModelsError("kind must be catalog, hf, or modelscope")
 
     recover_stale_job(p)
     with _JOB_LOCK:
@@ -1052,8 +1241,14 @@ def start_download(
 
         if kind == "catalog":
             job = _prepare_catalog_job(body, p)
+        elif kind == "modelscope":
+            job = _prepare_hf_job(body, p, hf_api=hf_api)
+            job["kind"] = "modelscope"
+            job["source"] = "modelscope"
+            job["revision"] = str(body.get("revision") or "master").strip() or "master"
         else:
             job = _prepare_hf_job(body, p, hf_api=hf_api)
+            job["source"] = source
         write_job(job, p)
 
     global _ACTIVE_PATHS, _THREAD
@@ -1117,7 +1312,17 @@ def _prepare_hf_job(body: dict, paths: ModelPaths, hf_api=None) -> dict:
         fmt = "gguf" if "gguf" in repo_id.lower() else "exl3"
     has_cfg = dest.exists() and (dest / "config.json").is_file()
     has_gguf = dest.exists() and any(dest.glob("*.gguf"))
-    if dest.exists() and (has_cfg or has_gguf) and not fm.has_incomplete_downloads(dest):
+    incomplete_gguf = False
+    if has_gguf:
+        from common.gguf_files import folder_gguf_report
+
+        incomplete_gguf = not folder_gguf_report(dest).get("complete", True)
+    if (
+        dest.exists()
+        and (has_cfg or has_gguf)
+        and not incomplete_gguf
+        and not fm.has_incomplete_downloads(dest)
+    ):
         raise ModelsError(f"{folder} is already installed", 409)
 
     size_bytes = body.get("size_bytes")
@@ -1206,6 +1411,8 @@ def _run_job(job_id: str) -> None:
             raise DownloadCancelled("cancelled")
         if job.get("kind") == "catalog":
             _run_catalog_job(job, paths)
+        elif job.get("kind") == "modelscope":
+            _run_modelscope_job(job, paths)
         else:
             _run_hf_job(job, paths)
         if _CANCEL.is_set():
@@ -1217,7 +1424,7 @@ def _run_job(job_id: str) -> None:
             "error": None,
             "file": "",
         }
-        if job.get("kind") == "hf" and job.get("folder"):
+        if job.get("kind") in {"hf", "modelscope"} and job.get("folder"):
             maybe_write_hf_profile(
                 job["folder"],
                 repo_id=job.get("repo_id") or "",
@@ -1301,12 +1508,58 @@ def _run_hf_job(job: dict, paths: ModelPaths) -> None:
     }
     patch_job(paths, message=f"Downloading {repo_id}", file=repo_id)
     fm.download_item(item, dest, tqdm_class=_job_tqdm_class(paths))
+    _assert_downloaded_weights(dest)
+
+
+def _assert_downloaded_weights(dest: Path) -> None:
+    from common.gguf_files import folder_gguf_report, incomplete_gguf_message
+
     has_cfg = (dest / "config.json").is_file()
     has_gguf = any(dest.glob("*.gguf"))
     if not has_cfg and not has_gguf:
         raise ModelsError(
             "Download finished but the folder has no config.json or .gguf file."
         )
+    if has_gguf:
+        report = folder_gguf_report(dest)
+        if report.get("missing_shards"):
+            raise ModelsError(incomplete_gguf_message(dest), 409)
+
+
+def _run_modelscope_job(job: dict, paths: ModelPaths) -> None:
+    from ui.modelscope import ModelScopeError, download_modelscope_snapshot
+
+    repo_id = str(job.get("repo_id") or "")
+    revision = str(job.get("revision") or "master")
+    folder = str(job.get("folder") or hf_folder_name(repo_id, "main"))
+    dest = paths.models_dir / folder
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    patch_job(paths, message=f"Downloading {repo_id} from ModelScope", file=repo_id)
+
+    def progress(done: int, total: int, name: str) -> None:
+        percent = min(100, int(done * 100 / total)) if total else 0
+        patch_job(
+            paths,
+            percent=percent,
+            bytes_done=done,
+            bytes_total=total or (read_job(paths) or {}).get("bytes_total") or 0,
+            file=name,
+            status="running",
+        )
+
+    try:
+        download_modelscope_snapshot(
+            repo_id,
+            dest,
+            revision=revision,
+            progress=progress,
+            cancelled=_CANCEL.is_set,
+        )
+    except ModelScopeError as exc:
+        if str(exc) == "cancelled" or _CANCEL.is_set():
+            raise DownloadCancelled("cancelled") from exc
+        raise ModelsError(str(exc), exc.status) from exc
+    _assert_downloaded_weights(dest)
 
 
 def profile_slug(folder_name: str) -> str:

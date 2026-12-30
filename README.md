@@ -60,6 +60,8 @@ Administrators can turn **Safe Mode** on or off for a model on the **Models** pa
 
 Safe Mode is a chat/tool policy, not a weight sandbox. It does not isolate model loading, native parsers, or the operating system. Prompt text and the chat template cannot turn it off.
 
+A split GGUF needs every shard in the same folder (`…-00001-of-00002.gguf` plus `…-00002-of-00002.gguf`). The Models download page lists those Hugging Face or ModelScope file locations. If a shard is missing, the folder stays Incomplete and llama.cpp stops instead of restarting in a loop.
+
 When Safe Mode is on for the loaded model:
 
 - Chat stays text-only. Markdown and code fences come back as text.
@@ -72,7 +74,7 @@ When Safe Mode is on for the loaded model:
 | Page | What it is for |
 |---|---|
 | **Status** | Profile, GPU mode, queue, health, restart, updates, stack backup |
-| **Models** | Administrator: search Hugging Face for EXL2/EXL3, download catalog LLMs, Flux/Qwen-Image, and optional audio/video packs, delete unused weights |
+| **Models** | Administrator: search Hugging Face, Alibaba Qwen, or ModelScope for EXL2/EXL3/GGUF, see GGUF shard files and Hub locations, download catalog LLMs, Flux/Qwen-Image, and optional audio/video packs, delete unused weights |
 | **Gallery** | Generated images, audio, and video (administrators see every account) |
 | **Logs** | TabbyAPI and ComfyUI output |
 | **Users** | Administrator: create, reset, or delete Tabby accounts |

@@ -33,6 +33,30 @@ if [[ -z "${LLAMA_MODEL:-}" ]]; then
   echo "LLAMA_MODEL is not set. Switch to a GGUF profile first." >&2
   exit 1
 fi
+if [[ ! -f "$LLAMA_MODEL" ]]; then
+  echo "GGUF missing: $LLAMA_MODEL" >&2
+  exit 1
+fi
+# Split GGUFs need every shard beside the first file. A missing 00002 makes
+# llama-server exit immediately; fail here so systemd is not left looping.
+python3 - "$LLAMA_MODEL" <<'PY'
+import re, sys
+from pathlib import Path
+path = Path(sys.argv[1])
+match = re.match(r"^(?P<stem>.+)-(?P<index>\d{5})-of-(?P<total>\d{5})\.gguf$", path.name, re.I)
+if not match:
+    raise SystemExit(0)
+total = int(match.group("total"))
+stem = match.group("stem")
+missing = [
+    f"{stem}-{index:05d}-of-{total:05d}.gguf"
+    for index in range(1, total + 1)
+    if not (path.parent / f"{stem}-{index:05d}-of-{total:05d}.gguf").is_file()
+]
+if missing:
+    print("Split GGUF is missing: " + ", ".join(missing), file=sys.stderr)
+    raise SystemExit(1)
+PY
 ARGS=(
   --host "${LLAMA_HOST:-127.0.0.1}"
   --port "${LLAMA_PORT:-5002}"
