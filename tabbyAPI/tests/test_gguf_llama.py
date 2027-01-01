@@ -39,6 +39,17 @@ class LlamaAdapterTests(unittest.TestCase):
         self.assertNotIn("dry_sequence_breakers", body)
         self.assertEqual(body["tools"][0]["function"]["name"], "grep")
         self.assertIn("<|im_end|>", body["stop"])
+        self.assertNotIn("return_progress", body)
+
+    def test_adapt_chat_payload_asks_for_prefill_progress_when_streaming(self):
+        body = adapt_chat_payload(
+            {
+                "messages": [{"role": "user", "content": "hello?"}],
+                "stream": True,
+            },
+            caps={},
+        )
+        self.assertTrue(body["return_progress"])
 
     def test_adapt_chat_payload_stops_chatml_and_fim(self):
         body = adapt_chat_payload(
@@ -222,6 +233,15 @@ class LlamaAdapterTests(unittest.TestCase):
         )
         self.assertTrue(body["chat_template_kwargs"]["enable_thinking"])
 
+    def test_rewrite_sse_drops_prefill_progress(self):
+        line, in_think = rewrite_sse_line(
+            'data: {"choices":[{"delta":{"role":"assistant","content":null}}],'
+            '"prompt_progress":{"total":120,"cache":0,"processed":32,"time_ms":800}}',
+            in_think=False,
+        )
+        self.assertEqual(line, "")
+        self.assertFalse(in_think)
+
     def test_rewrite_sse_maps_think_tags(self):
         line, in_think = rewrite_sse_line(
             'data: {"choices":[{"delta":{"content":"<think>plan"}}]}',
@@ -385,8 +405,8 @@ class LlamaRuntimeTests(unittest.TestCase):
         self.assertEqual(args[args.index("--cache-type-k") + 1], "q8_0")
         self.assertEqual(args[args.index("--cache-type-v") + 1], "q8_0")
         self.assertEqual(args[args.index("--cache-ram") + 1], "0")
-        self.assertEqual(args[args.index("--batch-size") + 1], "512")
-        self.assertEqual(args[args.index("--ubatch-size") + 1], "256")
+        self.assertEqual(args[args.index("--batch-size") + 1], "64")
+        self.assertEqual(args[args.index("--ubatch-size") + 1], "32")
         self.assertIn("--kv-unified", args)
 
     def test_llama_argv_keeps_configured_ctx_for_heavy_gguf(self):
@@ -735,6 +755,8 @@ class InstallerLlamaTests(unittest.TestCase):
         self.assertIn("LLAMA_PARALLEL:-1", start.read_text(encoding="utf-8"))
         self.assertIn("LLAMA_CACHE_RAM:-0", start.read_text(encoding="utf-8"))
         self.assertIn("--batch-size", start.read_text(encoding="utf-8"))
+        self.assertIn("LLAMA_BATCH:-64", start.read_text(encoding="utf-8"))
+        self.assertIn("LLAMA_UBATCH:-32", start.read_text(encoding="utf-8"))
         self.assertIn("--kv-unified", start.read_text(encoding="utf-8"))
         self.assertIn("00001-of-", start.read_text(encoding="utf-8"))
         self.assertIn("LLAMA_MMPROJ", start.read_text(encoding="utf-8"))

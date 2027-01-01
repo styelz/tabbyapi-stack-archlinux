@@ -178,6 +178,8 @@ def _rewrite_llama_stream(result: StreamingResponse) -> StreamingResponse:
                         rewritten, in_think = rewrite_sse_line(
                             line.rstrip("\n"), in_think=in_think, state=state
                         )
+                        if not rewritten:
+                            continue
                         tokens = note_llama_sse_line(rewritten, request_id, tokens)
                         out_parts.append(
                             rewritten + ("\n" if line.endswith("\n") else "")
@@ -395,6 +397,8 @@ async def generate_chat_stream(
         async for line in backend.aiter_lines():
             if llama and line.startswith("data:"):
                 line, in_think = rewrite_sse_line(line, in_think=in_think, state=state)
+                if not line:
+                    continue
             try:
                 from common.safe_mode import safe_mode_on, strip_sse_json_line
 

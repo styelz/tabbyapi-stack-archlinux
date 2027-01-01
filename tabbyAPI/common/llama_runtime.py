@@ -28,8 +28,12 @@ DEFAULT_FIT_TARGET_MIB = 2048
 DEFAULT_CACHE_TYPE = "q8_0"
 DEFAULT_FLASH_ATTN = "on"
 DEFAULT_CACHE_RAM_MIB = 0
-DEFAULT_BATCH = 512
-DEFAULT_UBATCH = 256
+# llama-server only honors a cancelled request between update_slots batches.
+# A 512-token batch made UI Stop wait out the rest of prefill while the
+# screensaver still showed the prompt. 64/32 lets cancel land in about a
+# second after the current chunk, without unloading the GGUF.
+DEFAULT_BATCH = 64
+DEFAULT_UBATCH = 32
 DUMMY_MODEL = "gpt-4o"
 LLAMA_ALIASES = {
     "llama": "llama",

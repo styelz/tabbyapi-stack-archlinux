@@ -284,6 +284,8 @@ async def _pump_console_result(
     iterator = getattr(result, "body_iterator", None)
     if iterator is not None:
         async for item in _iter_sse(result):
+            if flight.abort_event.is_set():
+                break
             await flight.publish(item)
         return
     message = _completion_message(result)

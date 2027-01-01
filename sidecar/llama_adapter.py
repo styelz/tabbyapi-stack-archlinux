@@ -395,6 +395,11 @@ def adapt_chat_payload(
     if _needs_simple_prompt(info, blob):
         _simplify_system(body)
     _apply_thinking_kwargs(body, payload or {})
+    # Prefill streams nothing by default, so llama-server only notices a
+    # closed client when HTTP poll times out. Progress events keep that
+    # poll awake and let UI Stop cancel mid-prompt.
+    if body.get("stream"):
+        body["return_progress"] = True
     return body
 
 
@@ -425,6 +430,21 @@ def _delta_reasoning_from_think(text: str, in_think: bool) -> tuple[str, str, bo
     return reasoning, content, in_think
 
 
+def _sse_has_text(event: dict[str, Any]) -> bool:
+    choices = event.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        return False
+    choice = choices[0]
+    for blob in (choice.get("delta"), choice.get("message")):
+        if not isinstance(blob, dict):
+            continue
+        if blob.get("content") or blob.get("reasoning_content") or blob.get("tool_calls"):
+            return True
+        if blob.get("text"):
+            return True
+    return False
+
+
 def rewrite_sse_line(
     line: str,
     *,
@@ -443,6 +463,8 @@ def rewrite_sse_line(
         return line, in_think
     if not isinstance(event, dict):
         return line, in_think
+    if event.get("prompt_progress") and not _sse_has_text(event):
+        return "", in_think
     choices = event.get("choices")
     if not isinstance(choices, list) or not choices:
         return line, in_think
