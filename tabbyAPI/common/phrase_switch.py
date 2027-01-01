@@ -1962,6 +1962,12 @@ def requested_image_prompt(
         if explicit_only and not IMAGE_NOUN_RE.search(text):
             return None
         return prompt or None
+    from common.gpu_mode import QWEN_IMAGE_PREFIX
+
+    qwen = QWEN_IMAGE_PREFIX.match(text)
+    if qwen:
+        # Keep the prefix so Comfy still loads Qwen-Image for this line.
+        return text.strip() or None
     if explicit_only:
         return None
     return text

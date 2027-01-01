@@ -2321,17 +2321,32 @@ async def handle(
     if refuses_new_images(ask) and not IMAGE_GEN_RE.match(ask):
         return None
 
+    # Start Comfy for explicit picture lines before mixed-plan classify.
+    explicit = requested_image_prompt(data, explicit_only=True)
+    if llm_ready and explicit:
+        started = await _start_prompt_job(
+            explicit,
+            api_base or "",
+            restore=True,
+            source_image=source_image,
+            owner=owner,
+            chat_id=chat_id,
+        )
+        return await _hold_then_reply(
+            data,
+            started,
+            mixed=False,
+            api_base=api_base,
+            console=console,
+            workspace=workspace,
+        )
+
     if llm_ready and not turn_needs_image_classify(ask):
         return None
 
     if llm_ready:
         rasters = workspace_raster_paths(owner, chat_id) if workspace else []
         prior = _classify_prior_facts(job, rasters)
-        from common.phrase_switch import turn_looks_like_image
-        from ui.flight import publish_console_status
-
-        if turn_looks_like_image(ask):
-            await publish_console_status("Planning the picture")
         plan = await classify_image_turn(
             data, disconnect_handler=disconnect_handler, prior_facts=prior
         )
@@ -2451,25 +2466,6 @@ async def handle(
                 code_response=code_response,
                 console=console,
             )
-
-    explicit = requested_image_prompt(data, explicit_only=True)
-    if llm_ready and explicit:
-        started = await _start_prompt_job(
-            explicit,
-            api_base or "",
-            restore=True,
-            source_image=source_image,
-            owner=owner,
-            chat_id=chat_id,
-        )
-        return await _hold_then_reply(
-            data,
-            started,
-            mixed=False,
-            api_base=api_base,
-            console=console,
-            workspace=workspace,
-        )
 
     if not llm_ready and gpu_is_comfy:
         prompt = requested_image_prompt(data)

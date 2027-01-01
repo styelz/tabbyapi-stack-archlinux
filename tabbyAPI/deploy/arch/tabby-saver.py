@@ -4,10 +4,12 @@
 Does not import TabbyAPI or CUDA. Polls GET /v1/ui/saver/state on localhost.
 Pygame draws into RAM (SDL dummy). Pixels go to /dev/fb0 with the CPU.
 
-Never open kmsdrm/EGL/GL — NVIDIA's kmsdrm driver ignores LIBGL_ALWAYS_SOFTWARE
+Never open NVIDIA kmsdrm/EGL/GL — that driver ignores LIBGL_ALWAYS_SOFTWARE
 and steals SM time from the LLM. CUDA/GL heaps would also take VRAM from the
-model. The display engine (scanout, vblank, optional plane scale) is fine: it
-does not run shaders and it retargets the console framebuffer already in VRAM.
+model. When the console is on another GPU (Intel/AMD onboard), compose at the
+panel size so the HUD stays sharp. The display engine (scanout, vblank,
+optional plane scale) is fine: it does not run shaders and it retargets the
+console framebuffer already in VRAM.
 """
 
 from __future__ import annotations
@@ -246,6 +248,81 @@ def display_scale_wanted() -> bool:
     return raw not in {"0", "false", "no", "off"}
 
 
+def read_fb_name(sys_dir: str = "/sys/class/graphics/fb0") -> str:
+    try:
+        return Path(sys_dir).joinpath("name").read_text(encoding="ascii", errors="replace").strip()
+    except OSError:
+        return ""
+
+
+def console_is_nvidia(sys_dir: str = "/sys/class/graphics/fb0") -> bool:
+    return "nvidia" in read_fb_name(sys_dir).lower()
+
+
+def saver_high_quality(*, fb_sys: str = "/sys/class/graphics/fb0") -> bool:
+    """Native HUD and a smoother field when the monitor is not on the NVIDIA GPU.
+
+    TABBY_SAVER_QUALITY=high|low overrides the auto check. Auto is high when
+    fb0 is Intel/AMD (or any non-NVIDIA console) so the RTX can stay on compute.
+    """
+    raw = os.environ.get("TABBY_SAVER_QUALITY", "auto").strip().lower()
+    if raw in {"high", "1", "true", "yes", "on"}:
+        return True
+    if raw in {"low", "0", "false", "no", "off"}:
+        return False
+    return not console_is_nvidia(fb_sys)
+
+
+def compose_max_edge(*, high_quality: bool | None = None) -> int:
+    raw = os.environ.get("TABBY_SAVER_COMPOSE_EDGE", "").strip()
+    if raw.isdigit():
+        return max(64, int(raw))
+    if high_quality is None:
+        high_quality = saver_high_quality()
+    return 8192 if high_quality else 1280
+
+
+def idle_field_max_edge(*, high_quality: bool | None = None) -> int:
+    """Idle thermal field cap. HUD still draws at the compose size."""
+    if high_quality is None:
+        high_quality = saver_high_quality()
+    return 1920 if high_quality else 1280
+
+
+def live_field_size(*, high_quality: bool | None = None) -> tuple[int, int]:
+    if high_quality is None:
+        high_quality = saver_high_quality()
+    return (1280, 720) if high_quality else (480, 270)
+
+
+def drm_card_for_fb(
+    sys_dir: str = "/sys/class/graphics/fb0",
+    drm_dir: str = "/sys/class/drm",
+    dri_dir: str = "/dev/dri",
+) -> str | None:
+    """DRM node for the console framebuffer, not whichever card sorts first."""
+    try:
+        fb_dev = os.path.realpath(os.path.join(sys_dir, "device"))
+    except OSError:
+        return None
+    if not fb_dev:
+        return None
+    try:
+        names = os.listdir(drm_dir)
+    except OSError:
+        return None
+    for name in sorted(names):
+        if not name.startswith("card") or "-" in name or not name[4:].isdigit():
+            continue
+        try:
+            card_dev = os.path.realpath(os.path.join(drm_dir, name, "device"))
+        except OSError:
+            continue
+        if card_dev == fb_dev:
+            return os.path.join(dri_dir, name)
+    return None
+
+
 class _DrmModeModeInfo(ctypes.Structure):
     _fields_ = [
         ("clock", ctypes.c_uint32),
@@ -395,7 +472,14 @@ def _drm_lib() -> Any | None:
 
 
 def _drm_open_card() -> int | None:
+    preferred = drm_card_for_fb()
+    paths: list[str] = []
+    if preferred:
+        paths.append(preferred)
     for path in sorted(glob.glob("/dev/dri/card*")):
+        if path not in paths:
+            paths.append(path)
+    for path in paths:
         try:
             return os.open(path, os.O_RDWR | os.O_CLOEXEC)
         except OSError:
@@ -611,6 +695,7 @@ class CpuFramebuffer:
         self._rows: Any = None
         self._pad_cleared = False
         self.display_scale = False
+        self.smooth_present = False
         self._vsync_ok = True
         self._drm_state: dict[str, int] | None = None
 
@@ -708,7 +793,11 @@ class CpuFramebuffer:
             self._present_window(rows, src, cw, ch)
             del src, view
             return
-        if self.width % cw == 0 and self.height % ch == 0:
+        if (
+            not getattr(self, "smooth_present", False)
+            and self.width % cw == 0
+            and self.height % ch == 0
+        ):
             self._present_integer(rows, src, cw, ch)
             del src, view
             return
@@ -716,7 +805,12 @@ class CpuFramebuffer:
         ky = 1
         stage_h = self.height
         stage = self._staging_surface(pygame_mod, stage_h)
-        pygame_mod.transform.scale(surface, (self.width, stage_h), stage)
+        scaler = (
+            pygame_mod.transform.smoothscale
+            if getattr(self, "smooth_present", False)
+            else pygame_mod.transform.scale
+        )
+        scaler(surface, (self.width, stage_h), stage)
         del src, view
         view = stage.get_buffer()
         src = np.frombuffer(view, dtype=np.uint8).reshape(stage_h, 1, stage.get_pitch())
@@ -2134,12 +2228,18 @@ def paint_fps(fps: int, *, live: bool, present_cheap: bool = False) -> int:
     return want
 
 
+def scale_surface(pygame_mod: Any, src: Any, size: tuple[int, int], dest: Any, *, smooth: bool) -> Any:
+    scaler = pygame_mod.transform.smoothscale if smooth else pygame_mod.transform.scale
+    return scaler(src, size, dest)
+
+
 def field_paint_size(
     width: int,
     height: int,
     *,
     live: bool,
     compose: tuple[int, int] | None = None,
+    idle_max_edge: int = 0,
 ) -> tuple[int, int]:
     """Busy jobs keep the cheap grid; idle can fill the compose surface."""
     w = max(64, int(width))
@@ -2147,6 +2247,9 @@ def field_paint_size(
     if live or compose is None:
         return w, h
     cw, ch = int(compose[0]), int(compose[1])
+    cap = int(idle_max_edge or 0)
+    if cap > 0 and max(cw, ch) > cap:
+        return compose_size(cw, ch, cap)
     if cw >= w and ch >= h:
         return cw, ch
     return w, h
@@ -4047,7 +4150,11 @@ def is_graphic_comm(comm: str) -> bool:
         return False
     if text in _GRAPHIC_COMMS:
         return True
-    return text.startswith("gdm-") or text.startswith("sddm-")
+    return (
+        text.startswith("gdm-")
+        or text.startswith("sddm-")
+        or text.startswith("lightdm")
+    )
 
 
 def graphic_proc_present(proc_dir: str = "/proc") -> bool:
@@ -4141,6 +4248,58 @@ def graphical_console_present(
     live X11 socket or a compositor/DM process is the real signal.
     """
     return x11_socket_present(x11_dir) or graphic_proc_present(proc_dir)
+
+
+def graphical_session_vts(ps_text: str | None = None) -> set[int]:
+    """VT numbers that currently belong to X/Wayland or a display manager."""
+    if ps_text is None:
+        try:
+            ps_text = subprocess.check_output(
+                ["ps", "-eo", "tty=,comm="],
+                text=True,
+                timeout=1.0,
+                stderr=subprocess.DEVNULL,
+            )
+        except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            return set()
+    found: set[int] = set()
+    for raw in (ps_text or "").splitlines():
+        parts = raw.split(None, 1)
+        if len(parts) != 2:
+            continue
+        tty, comm = parts[0].strip(), parts[1].strip()
+        if not is_graphic_comm(comm):
+            continue
+        name = _tty_basename(tty)
+        if name.startswith("tty") and name[3:].isdigit():
+            found.add(int(name[3:]))
+    return found
+
+
+def console_wants_overlay(
+    *,
+    graphical: bool | None = None,
+    foreground_nr: int | None = None,
+    graphical_vts: set[int] | None = None,
+    saver_tty: str = "",
+) -> bool:
+    """Overlay the X seat only while that graphical VT is actually on screen.
+
+    LightDM on tty7 must not block the tty8 kiosk when the user is on tty1.
+    """
+    if graphical is None:
+        graphical = graphical_console_present()
+    if not graphical:
+        return False
+    if foreground_nr is None:
+        foreground_nr = foreground_vt(saver_tty)
+    if graphical_vts is None:
+        graphical_vts = graphical_session_vts()
+    if foreground_nr and graphical_vts:
+        return int(foreground_nr) in graphical_vts
+    if foreground_nr:
+        return int(foreground_nr) == 7
+    return True
 
 
 def unpack_vt_active(buf: bytes | bytearray) -> int:
@@ -4469,6 +4628,8 @@ def _init_display(windowed: bool, overlay: bool = False):
     os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
     os.environ.setdefault("SDL_AUDIODRIVER", "dummy")
     fb: CpuFramebuffer | None = None
+    display = None
+    high = saver_high_quality()
     if overlay:
         pass
     elif not windowed:
@@ -4505,20 +4666,48 @@ def _init_display(windowed: bool, overlay: bool = False):
             width, height = 1920, 1080
         flags = int(getattr(pygame, "FULLSCREEN", 0) or 0)
         noframe = int(getattr(pygame, "NOFRAME", 0) or 0)
-        screen = pygame.display.set_mode((width, height), flags | noframe)
+        top = int(getattr(pygame, "WINDOW_ALWAYS_ON_TOP", 0) or 0)
+        display = pygame.display.set_mode((width, height), flags | noframe | top)
         pygame.display.set_caption("tabbyapi-stack")
-        return pygame, screen, None
+        canvas_size = compose_size(width, height, compose_max_edge(high_quality=high))
+        if canvas_size == (width, height):
+            screen = display
+        else:
+            screen = pygame.Surface(canvas_size)
+        print(
+            f"tabby-saver: overlay compose {screen.get_size()[0]}x{screen.get_size()[1]} "
+            f"on {width}x{height}"
+            + (" high quality" if high else ""),
+            file=sys.stderr,
+        )
+        return pygame, screen, None, display
     if windowed:
         screen = pygame.display.set_mode((1280, 720), pygame.RESIZABLE)
         pygame.display.set_caption("tabbyapi-stack")
-        return pygame, screen, None
+        return pygame, screen, None, screen
     fb = CpuFramebuffer()
     pygame.display.set_mode((1, 1))
     # Same pixel layout as fb0 so present_surface can copy straight into it.
-    screen = pygame.Surface(compose_size(*fb.size()), 0, 32, fb.masks)
-    fb.try_display_scale(*screen.get_size())
+    screen = pygame.Surface(
+        compose_size(*fb.size(), compose_max_edge(high_quality=high)),
+        0,
+        32,
+        fb.masks,
+    )
+    fb.smooth_present = bool(high)
+    if screen.get_size() != fb.size():
+        if not fb.try_display_scale(*screen.get_size()):
+            fb.smooth_present = bool(high)
+    else:
+        fb.smooth_present = False
+    print(
+        f"tabby-saver: compose {screen.get_size()[0]}x{screen.get_size()[1]} "
+        f"for fb {fb.size()[0]}x{fb.size()[1]}"
+        + (" high quality" if high else ""),
+        file=sys.stderr,
+    )
     set_tty_graphics(True)
-    return pygame, screen, fb
+    return pygame, screen, fb, None
 
 
 def _close_display(pygame_mod: Any, fb: CpuFramebuffer | None = None) -> None:
@@ -4558,8 +4747,13 @@ def run_visible_field(
     overlay: bool = False,
 ) -> str:
     """Paint until input (kiosk) or ESC/Q (window). Returns dismiss, yield, or quit."""
-    pygame, screen, fb = _init_display(args.window, overlay=overlay)
+    pygame, screen, fb, display = _init_display(args.window, overlay=overlay)
     windowed = bool(args.window) and not overlay
+    high = saver_high_quality()
+    idle_edge = idle_field_max_edge(high_quality=high)
+    live_w, live_h = live_field_size(high_quality=high)
+    if not high:
+        live_w, live_h = int(args.width), int(args.height)
     try:
         if windowed or overlay:
             pygame.event.set_grab(True)
@@ -4624,11 +4818,17 @@ def run_visible_field(
                     return "dismiss"
             if (
                 not windowed
-                and not overlay
                 and (now - graphics_checked) >= _GRAPHIC_POLL_S
             ):
                 graphics_checked = now
-                if graphical_console_present():
+                wants_overlay = console_wants_overlay(saver_tty=args.saver_tty)
+                if overlay and not wants_overlay:
+                    print(
+                        "tabby-saver: leaving X overlay; graphical VT is not foreground",
+                        file=sys.stderr,
+                    )
+                    return "yield"
+                if not overlay and wants_overlay:
                     print(
                         "tabby-saver: yielding console to display manager",
                         file=sys.stderr,
@@ -4645,14 +4845,18 @@ def run_visible_field(
             live = scene_is_live(scene)
             paint_live = apply_paint_priority(live, paint_live)
             fw, fh = field_paint_size(
-                args.width, args.height, live=live, compose=screen.get_size()
+                live_w,
+                live_h,
+                live=live,
+                compose=screen.get_size(),
+                idle_max_edge=idle_edge,
             )
             field = draw_field(fw, fh, scene, screen)
             size = screen.get_size()
             if field.get_size() == size:
                 screen.blit(field, (0, 0))
             else:
-                pygame.transform.scale(field, size, screen)
+                scale_surface(pygame, field, size, screen, smooth=high)
             draw_idle_orbits(pygame, screen, scene)
             draw_sleepers(pygame, screen, scene)
             draw_neurons(pygame, screen, scene)
@@ -4665,12 +4869,23 @@ def run_visible_field(
                 info = pygame.font.Font(None, info_n)
                 font_h = height
             draw_hud(screen, font, small, scene, info)
-            cheap = fb is None or fb.present_cheap
+            canvas_edge = max(screen.get_size())
+            cheap = bool(fb is not None and fb.present_cheap) or (
+                fb is None and canvas_edge <= 1280
+            )
             if fb is not None:
                 if not live:
                     fb.wait_vblank()
                 fb.present_surface(pygame, screen)
             else:
+                if display is not None and display is not screen:
+                    scale_surface(
+                        pygame,
+                        screen,
+                        display.get_size(),
+                        display,
+                        smooth=high,
+                    )
                 pygame.display.flip()
             clock.tick(paint_fps(args.fps, live=live, present_cheap=cheap))
     finally:
@@ -4708,23 +4923,31 @@ def main(argv: list[str] | None = None) -> int:
         # start after the first key/mouse dismiss, not at process start.
         # LightDM/X uses the logged-in idle wait, then overlays that seat
         # instead of chvt (NVIDIA cannot recover a stolen DRM master).
+        # A text VT still gets the tty8 kiosk while LightDM sits on tty7.
         boot = True
         show = True
         restore_nr = user_nr
-        if graphical_console_present():
+        overlay_seat = console_wants_overlay(saver_tty=args.saver_tty)
+        if overlay_seat:
             boot = False
             show = False
             print(
                 "tabby-saver: display manager present; overlay after idle",
                 file=sys.stderr,
             )
+        elif graphical_console_present():
+            print(
+                "tabby-saver: display manager on another VT; kiosk stays on",
+                args.saver_tty,
+                file=sys.stderr,
+            )
         while True:
             if stop_requested():
                 return 0
             if show:
-                graphical = graphical_console_present()
-                overlay_env = x11_overlay_env() if graphical else None
-                if graphical and overlay_env is None:
+                overlay_seat = console_wants_overlay(saver_tty=args.saver_tty)
+                overlay_env = x11_overlay_env() if overlay_seat else None
+                if overlay_seat and overlay_env is None:
                     if _STOP.wait(2.0):
                         return 0
                     continue
@@ -4761,7 +4984,7 @@ def main(argv: list[str] | None = None) -> int:
                     action = run_visible_field(args, bus, follow, watch=watch)
                 except Exception as exc:
                     print(f"tabby-saver: display failed: {exc}", file=sys.stderr)
-                    if graphical_console_present():
+                    if console_wants_overlay(saver_tty=args.saver_tty):
                         watch.bump()
                         boot = False
                         show = False
@@ -4773,9 +4996,11 @@ def main(argv: list[str] | None = None) -> int:
                     return 0
                 watch.bump()
                 boot = False
-                graphical = action == "yield" or graphical_console_present()
+                overlay_seat = action == "yield" or console_wants_overlay(
+                    saver_tty=args.saver_tty
+                )
                 target = restore_vt_after_field(
-                    graphical=graphical,
+                    graphical=overlay_seat,
                     previous_nr=restore_nr,
                     user_nr=user_nr,
                     saver_nr=saver_nr,
@@ -4785,14 +5010,14 @@ def main(argv: list[str] | None = None) -> int:
                 show = False
                 continue
             login_checked = time.monotonic()
-            graphical = graphical_console_present()
+            overlay_seat = console_wants_overlay(saver_tty=args.saver_tty)
             while not show:
                 now = time.monotonic()
                 # loginctl + who + ps are forks; every 0.25 s is wasted while
                 # the user is at the console. 2 s is well inside the logout wait.
                 if (now - login_checked) >= 2.0:
                     logged_in = console_logged_in(user_tty, saver_tty=args.saver_tty)
-                    graphical = graphical_console_present()
+                    overlay_seat = console_wants_overlay(saver_tty=args.saver_tty)
                     login_checked = now
                 if should_resume_saver(
                     now=now,
@@ -4801,7 +5026,7 @@ def main(argv: list[str] | None = None) -> int:
                     logout_idle_s=max(0.0, float(args.logout_idle)),
                     logged_in=logged_in,
                     boot=boot,
-                    graphical=graphical,
+                    graphical=overlay_seat,
                 ):
                     show = True
                     break

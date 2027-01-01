@@ -346,7 +346,11 @@ class ChatJsStopQueueSteerTests(unittest.TestCase):
         self.assertIn("chatWide", self.src)
         self.assertIn(".chat-shell.is-chat-focus .chat-stage-main > .chat-log-wrap", css)
         self.assertIn("max-width: var(--chat-focus-max);", css)
+        self.assertIn("--chat-focus-max: 92rem;", css)
         self.assertIn(".chat-shell.is-chat-focus.is-chat-wide .chat-compose-body", css)
+        self.assertNotIn("max-width: min(760px, 92%);", css)
+        self.assertRegex(css, r"\.chat-turn \{[^}]*width: 100%")
+        self.assertRegex(css, r"\.chat-turn \.bubble\.assistant \{[^}]*width: 100%")
 
     def test_sidebar_row_actions_overlay_the_cell(self):
         css = CHAT_CSS.read_text(encoding="utf-8")

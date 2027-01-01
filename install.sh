@@ -3214,7 +3214,7 @@ no input; after logout it waits ${TABBY_SAVER_LOGOUT_IDLE_S}s.
 
 Do not enable if Omarchy or another desktop already owns the GPU.
 Starting LightDM later overlays that login screen after the same
-idle timeout as a used console." \
+idle timeout as a used console. A text VT still uses the kiosk." \
     "$yn" || rc=$?
   case "$rc" in
     2) return 0 ;;
@@ -4502,7 +4502,7 @@ Start / stop
   If you used a USB cache you can unmount it.
 
 TTY screensaver (spare VT, default tty8; on unless a desktop owns the GPU)
-  Do not leave it enabled beside Omarchy. LightDM is overlaid after the idle timeout.
+  Do not leave it enabled beside Omarchy. LightDM is overlaid after the idle timeout while that seat is foreground.
   Settings / tsctl can disable it.
   tsctl screensaver enable
   tsctl screensaver timeout=120

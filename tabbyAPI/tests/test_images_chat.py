@@ -142,6 +142,25 @@ class ClassifySkipTests(unittest.TestCase):
         self.assertFalse(turn_looks_like_image("Implement a login component"))
         self.assertFalse(turn_looks_like_image("Fix the javascript click handler"))
 
+    def test_explicit_picture_lines_are_comfy_prompts(self):
+        from common.phrase_switch import requested_image_prompt
+
+        self.assertEqual(
+            requested_image_prompt(_user("generate an image of a cat"), explicit_only=True),
+            "a cat",
+        )
+        self.assertEqual(
+            requested_image_prompt(
+                _user("qwen-image: a cafe logo"), explicit_only=True
+            ),
+            "qwen-image: a cafe logo",
+        )
+        self.assertIsNone(
+            requested_image_prompt(
+                _user("Create a website with a logo"), explicit_only=True
+            )
+        )
+
     def test_followup_questions_are_chat_not_comfy_prompts(self):
         from common.phrase_switch import looks_like_chat_not_image, requested_image_prompt
 
@@ -689,10 +708,12 @@ class ChatHoldTests(unittest.IsolatedAsyncioTestCase):
         classify = mock.AsyncMock(
             return_value=ImageTurnPlan(action="none", items=[])
         )
+        publish = mock.AsyncMock()
         with (
             mock.patch("images.chat.get_mcp_image_job", return_value=None),
             mock.patch("images.chat.active_mcp_image_job", return_value=None),
             mock.patch("images.chat.classify_image_turn", new=classify),
+            mock.patch("ui.flight.publish_console_status", new=publish),
             mock.patch(
                 "images.chat.start_mcp_image_job",
                 new=mock.AsyncMock(return_value=(job, "started")),
@@ -700,6 +721,7 @@ class ChatHoldTests(unittest.IsolatedAsyncioTestCase):
         ):
             await handle(data, "https://gpu.example/v1")
         classify.assert_awaited()
+        publish.assert_not_awaited()
 
     async def test_coding_without_image_does_not_publish_picture_status(self):
         data = _user("Implement a login component in javascript")
@@ -718,25 +740,50 @@ class ChatHoldTests(unittest.IsolatedAsyncioTestCase):
         classify.assert_awaited()
         publish.assert_not_awaited()
 
-    async def test_image_prompt_publishes_planning_status(self):
+    async def test_explicit_image_prompt_starts_before_classify(self):
         data = _user("generate an image of a cat")
         classify = mock.AsyncMock(
             return_value=ImageTurnPlan(action="none", items=[])
         )
         publish = mock.AsyncMock()
+        start = mock.AsyncMock()
+        hold = mock.AsyncMock(return_value="held")
         with (
             mock.patch("images.chat.get_mcp_image_job", return_value=None),
             mock.patch("images.chat.active_mcp_image_job", return_value=None),
             mock.patch("images.chat.classify_image_turn", new=classify),
             mock.patch("images.chat.llm_plan_images", new=mock.AsyncMock(return_value=[])),
-            mock.patch("images.chat._start_prompt_job", new=mock.AsyncMock()),
-            mock.patch("images.chat._hold_then_reply", new=mock.AsyncMock()),
+            mock.patch("images.chat._start_prompt_job", new=start),
+            mock.patch("images.chat._hold_then_reply", new=hold),
             mock.patch("ui.flight.publish_console_status", new=publish),
         ):
-            await handle(data, "https://gpu.example/v1")
-        classify.assert_awaited()
-        publish.assert_awaited()
-        self.assertEqual(publish.await_args.args[0], "Planning the picture")
+            response = await handle(data, "https://gpu.example/v1")
+        self.assertEqual(response, "held")
+        classify.assert_not_awaited()
+        publish.assert_not_awaited()
+        start.assert_awaited()
+        self.assertEqual(start.await_args.args[0], "a cat")
+        hold.assert_awaited()
+
+    async def test_qwen_image_prefix_starts_before_classify(self):
+        data = _user("qwen-image: a cafe logo")
+        classify = mock.AsyncMock(
+            return_value=ImageTurnPlan(action="generate", items=[])
+        )
+        start = mock.AsyncMock()
+        hold = mock.AsyncMock(return_value="held")
+        with (
+            mock.patch("images.chat.get_mcp_image_job", return_value=None),
+            mock.patch("images.chat.active_mcp_image_job", return_value=None),
+            mock.patch("images.chat.classify_image_turn", new=classify),
+            mock.patch("images.chat._start_prompt_job", new=start),
+            mock.patch("images.chat._hold_then_reply", new=hold),
+        ):
+            response = await handle(data, "https://gpu.example/v1")
+        self.assertEqual(response, "held")
+        classify.assert_not_awaited()
+        start.assert_awaited()
+        self.assertEqual(start.await_args.args[0], "qwen-image: a cafe logo")
 
     async def test_continue_nudge_after_comfy_ask_still_classifies(self):
         data = ChatCompletionRequest(

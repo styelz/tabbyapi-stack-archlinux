@@ -1717,6 +1717,7 @@ class SaverKioskSceneTests(unittest.TestCase):
     def test_graphic_comm_detects_lightdm_and_xorg(self):
         is_g = self.kiosk.is_graphic_comm
         self.assertTrue(is_g("lightdm"))
+        self.assertTrue(is_g("lightdm-gtk-gre"))
         self.assertTrue(is_g("Xorg"))
         self.assertTrue(is_g("gdm-x-session"))
         self.assertTrue(is_g("sddm-greeter"))
@@ -1785,6 +1786,29 @@ class SaverKioskSceneTests(unittest.TestCase):
         self.assertEqual(
             restore(graphical=False, previous_nr=1, user_nr=1, saver_nr=8),
             1,
+        )
+
+    def test_overlay_only_when_graphical_vt_is_foreground(self):
+        wants = self.kiosk.console_wants_overlay
+        self.assertFalse(
+            wants(graphical=False, foreground_nr=1, graphical_vts={7})
+        )
+        self.assertFalse(
+            wants(graphical=True, foreground_nr=1, graphical_vts={7})
+        )
+        self.assertTrue(
+            wants(graphical=True, foreground_nr=7, graphical_vts={7})
+        )
+        self.assertFalse(
+            wants(graphical=True, foreground_nr=1, graphical_vts=set())
+        )
+        self.assertTrue(
+            wants(graphical=True, foreground_nr=7, graphical_vts=set())
+        )
+        vts = self.kiosk.graphical_session_vts
+        self.assertEqual(
+            vts("tty7     Xorg\ntty1     agetty\ntty7     lightdm\n"),
+            {7},
         )
 
     def test_unpack_vt_active(self):
@@ -1975,6 +1999,53 @@ class SaverKioskSceneTests(unittest.TestCase):
         self.assertEqual(self.kiosk.compose_size(1920, 1080), (1280, 720))
         self.assertEqual(self.kiosk.compose_size(1280, 720), (1280, 720))
         self.assertEqual(self.kiosk.compose_size(800, 480), (800, 480))
+        self.assertEqual(self.kiosk.compose_size(3840, 2160, 8192), (3840, 2160))
+
+    def test_high_quality_when_console_is_not_nvidia(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            intel = Path(tmp) / "fb0"
+            intel.mkdir()
+            (intel / "name").write_text("i915drmfb\n", encoding="ascii")
+            nvidia = Path(tmp) / "fb1"
+            nvidia.mkdir()
+            (nvidia / "name").write_text("nvidia-drmdrmfb\n", encoding="ascii")
+            with mock.patch.dict(os.environ, {"TABBY_SAVER_QUALITY": "auto"}, clear=False):
+                self.assertTrue(self.kiosk.saver_high_quality(fb_sys=str(intel)))
+                self.assertFalse(self.kiosk.saver_high_quality(fb_sys=str(nvidia)))
+                self.assertEqual(
+                    self.kiosk.compose_max_edge(
+                        high_quality=self.kiosk.saver_high_quality(fb_sys=str(intel))
+                    ),
+                    8192,
+                )
+            with mock.patch.dict(os.environ, {"TABBY_SAVER_QUALITY": "low"}, clear=False):
+                self.assertFalse(self.kiosk.saver_high_quality(fb_sys=str(intel)))
+            with mock.patch.dict(os.environ, {"TABBY_SAVER_QUALITY": "high"}, clear=False):
+                self.assertTrue(self.kiosk.saver_high_quality(fb_sys=str(nvidia)))
+
+    def test_drm_card_for_fb_matches_console_device(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            intel = root / "pci-intel"
+            nvidia = root / "pci-nvidia"
+            intel.mkdir()
+            nvidia.mkdir()
+            fb = root / "fb0"
+            fb.mkdir()
+            (fb / "device").symlink_to(intel)
+            drm = root / "drm"
+            (drm / "card0").mkdir(parents=True)
+            (drm / "card1").mkdir()
+            (drm / "card0" / "device").symlink_to(nvidia)
+            (drm / "card1" / "device").symlink_to(intel)
+            dri = root / "dri"
+            dri.mkdir()
+            (dri / "card0").write_text("", encoding="ascii")
+            (dri / "card1").write_text("", encoding="ascii")
+            self.assertEqual(
+                self.kiosk.drm_card_for_fb(str(fb), str(drm), str(dri)),
+                str(dri / "card1"),
+            )
 
     def test_fb0_geometry_from_sysfs(self):
         import tempfile
@@ -2209,6 +2280,10 @@ class SaverKioskSceneTests(unittest.TestCase):
         self.assertEqual(size(480, 270, live=False, compose=(1280, 720)), (1280, 720))
         self.assertEqual(size(480, 270, live=False), (480, 270))
         self.assertEqual(size(960, 540, live=False, compose=(800, 480)), (960, 540))
+        self.assertEqual(
+            size(1280, 720, live=False, compose=(3840, 2160), idle_max_edge=1920),
+            (1920, 1080),
+        )
 
     def test_scene_is_live_follows_overlay(self):
         idle = self.kiosk.scene_from_state(

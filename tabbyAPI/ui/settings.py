@@ -95,7 +95,7 @@ SAVER_FIELDS = (
         "name": "enabled",
         "env": "TABBY_SAVER_ENABLED",
         "label": "Enable screensaver",
-        "description": "KMS kiosk on a spare TTY. While LightDM is up it overlays that X session after the same idle timeout as a used console, and does not steal the TTY.",
+        "description": "KMS kiosk on a spare TTY. When the monitor is on a separate GPU from the LLM, the field uses the panel resolution. While LightDM is the foreground seat it overlays that X session after idle; a text VT still gets the kiosk.",
         "kind": "bool",
         "optional": False,
         "default": True,
