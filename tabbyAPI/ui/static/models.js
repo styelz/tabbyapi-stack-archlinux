@@ -30,17 +30,7 @@ function mountModels(root) {
             <span class="muted" id="models-disk"></span>
           </div>
           <p class="muted" id="models-lib-empty" hidden>No models in the catalog yet.</p>
-          <table class="models-table data-table">
-            <thead>
-              <tr>
-                <th>Model</th>
-                <th class="models-kind">Kind</th>
-                <th class="num">Size</th>
-                <th></th>
-              </tr>
-            </thead>
-            <tbody id="models-lib-body"></tbody>
-          </table>
+          <div class="models-lib" id="models-lib-body"></div>
         </section>
         <section class="card models-pane">
           <div class="models-pane-head">
@@ -391,10 +381,6 @@ function mountModels(root) {
     return `<div class="models-prefs">${ctx}${vis}${safe}</div>`;
   }
 
-  function actionSlot(html) {
-    return html || '<span class="models-action-gap" aria-hidden="true"></span>';
-  }
-
   function paintLibrary(data) {
     const disk = data.disk || {};
     if (disk.free_bytes != null) {
@@ -449,21 +435,27 @@ function mountModels(root) {
           : "";
         const primary = download || load;
         const del = row.installed || row.partial
-          ? `<button type="button" class="btn danger" data-del="${id}">Delete</button>`
+          ? `<button type="button" class="btn danger" data-del="${id}"${row.loaded ? ' disabled title="Unload this model before deleting it"' : ""}>Delete</button>`
           : "";
         const dests = destFolderHint(row);
         const destLine = dests
           ? `<div class="muted models-sub">${TabbyUI.escapeHtml(dests)}</div>`
           : "";
-        return `<tr data-id="${id}" data-kind="${TabbyUI.escapeHtml(row.kind)}" data-catalog="${catalogId}">
-          <td><strong>${name}</strong><div class="muted models-sub">${sub}</div>${destLine}${modelPrefs(row)}</td>
-          <td class="muted models-kind">${kind}</td>
-          <td class="num">${TabbyUI.escapeHtml(size)}</td>
-          <td class="models-actions">${actionSlot(primary)}${actionSlot(del)}</td>
-        </tr>`;
+        const loadedClass = row.loaded ? " is-loaded" : "";
+        return `<article class="models-row${loadedClass}" data-id="${id}" data-kind="${TabbyUI.escapeHtml(row.kind)}" data-catalog="${catalogId}">
+          <div class="models-row-main">
+            <div class="models-row-title">
+              <strong>${name}</strong>
+              <span class="models-row-size">${TabbyUI.escapeHtml(size)}</span>
+            </div>
+            <div class="models-row-meta"><span class="models-kind">${kind}</span>${sub ? ` ${sub}` : ""}</div>
+            ${destLine}${modelPrefs(row)}
+          </div>
+          <div class="models-actions">${primary}${del}</div>
+        </article>`;
     };
     const groupHeader = (label) =>
-      `<tr class="models-group"><td colspan="4"><span class="models-group-label">${label}</span></td></tr>`;
+      `<div class="models-group"><span class="models-group-label">${label}</span></div>`;
     const installed = rows.filter((row) => row.installed || row.partial);
     const available = rows.filter((row) => !row.installed && !row.partial);
     const chunks = [];
@@ -915,7 +907,7 @@ function mountModels(root) {
         const reload = load.hasAttribute("data-reload");
         load.disabled = true;
         load.textContent = reload ? "Reloading" : "Loading";
-        const row = load.closest("tr");
+        const row = load.closest(".models-row");
         if (row) {
           row.classList.add("is-switching");
           const badge = row.querySelector(".models-badge.is-on");
@@ -940,7 +932,7 @@ function mountModels(root) {
       }
       if (del) {
         const id = del.getAttribute("data-del");
-        const row = del.closest("tr");
+        const row = del.closest(".models-row");
         const kind = (row && row.getAttribute("data-kind")) || "llm";
         const yes = await TabbyUI.confirmModal({
           title: "Delete model",

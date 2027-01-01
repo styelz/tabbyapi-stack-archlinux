@@ -40,6 +40,8 @@ class ModelsJobBannerTests(unittest.TestCase):
         self.assertIn("data-alias", self.src)
         self.assertIn("data-pretty", self.src)
         self.assertIn("class=\"models-kind\"", self.src)
+        self.assertIn("class=\"models-lib\"", self.src)
+        self.assertIn("models-row", self.src)
         self.assertIn("data-format=\"gguf\"", self.src)
         self.assertIn(">GGUF</button>", self.src)
         self.assertIn("data-source=\"alibaba\"", self.src)

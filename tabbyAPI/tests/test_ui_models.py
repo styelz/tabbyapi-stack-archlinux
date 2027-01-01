@@ -297,6 +297,53 @@ class LibraryAndDeleteTests(unittest.TestCase):
             self.assertIn("free_bytes", data["disk"])
             self.assertIsNone(data["llms"][0]["max_seq_len"])
 
+    def test_library_marks_llama_gguf_folder_loaded(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            paths = _paths(root)
+            folder = paths.models_dir / "Qwen4-35B-A3B-OBLITERATED-Looped-Q4_K_M-GGUF"
+            folder.mkdir()
+            (folder / "model.gguf").write_bytes(b"gguf")
+            (paths.profiles_dir / "qwen4.yml").write_text(
+                "pretty: Qwen4\nmodel:\n  backend: llamacpp\n"
+                "  model_name: Qwen4-35B-A3B-OBLITERATED-Looped-Q4_K_M-GGUF\n",
+                encoding="utf-8",
+            )
+            gguf = folder / "model.gguf"
+            data = library_state(paths, loaded=str(gguf))
+            self.assertTrue(data["llms"][0]["loaded"])
+            self.assertEqual(data["llms"][0]["profile"], "qwen4")
+
+    def test_loaded_folder_uses_llama_runtime_when_tabby_is_unloaded(self):
+        runtime = {
+            "model": "/models/Qwen4-35B-A3B-OBLITERATED-Looped-Q4_K_M-GGUF/shard.gguf",
+            "profile": "qwen4",
+        }
+        with mock.patch("images.jobs.loaded_tabby_name", return_value=None), mock.patch(
+            "common.llama_runtime.llama_up", return_value=True
+        ), mock.patch("common.llama_runtime.read_llama_runtime", return_value=runtime), mock.patch.object(
+            ui_models, "MODELS_DIR", Path("/models")
+        ):
+            self.assertEqual(
+                ui_models._loaded_folder(),
+                "Qwen4-35B-A3B-OBLITERATED-Looped-Q4_K_M-GGUF",
+            )
+
+    def test_delete_refuses_loaded_llama_folder(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            paths = _paths(root)
+            folder = paths.models_dir / "Qwen4-GGUF"
+            folder.mkdir()
+            (folder / "model.gguf").write_bytes(b"gguf")
+            with self.assertRaises(ModelsError) as caught:
+                delete_model(
+                    {"kind": "llm", "id": "Qwen4-GGUF"},
+                    paths=paths,
+                    loaded=str(folder / "model.gguf"),
+                )
+            self.assertEqual(caught.exception.status, 409)
+
     def test_library_includes_profile_context(self):
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)
@@ -1220,6 +1267,10 @@ class ModelsJsTests(unittest.TestCase):
         self.assertIn("TabbyUI.switchGpu", text)
         self.assertIn("is-switching", text)
         self.assertIn('force: true', text)
+        self.assertIn('class="models-lib"', text)
+        self.assertIn("models-row", text)
+        self.assertIn("Unload this model before deleting it", text)
+        self.assertNotIn('<table class="models-table data-table">', text)
 
 
 class DownloadByteProgressTests(unittest.TestCase):

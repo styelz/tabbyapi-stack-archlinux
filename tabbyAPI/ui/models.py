@@ -517,14 +517,71 @@ def load_catalog(path: Path | None = None) -> dict:
     return data if isinstance(data, dict) else {}
 
 
+def _loaded_match_key(loaded: str | None) -> str:
+    raw = str(loaded or "").strip()
+    if not raw:
+        return ""
+    path = Path(raw)
+    if path.suffix.lower() == ".gguf":
+        parent = path.parent.name
+        return (parent or path.name).lower()
+    if "/" in raw or "\\" in raw:
+        return path.name.lower()
+    return raw.lower()
+
+
+def _llama_loaded_folder(paths: ModelPaths | None = None) -> str | None:
+    """models/ folder currently served by llama.cpp, if that process is up."""
+    try:
+        from common.llama_runtime import llama_up, read_llama_runtime
+    except Exception:
+        return None
+    try:
+        if not llama_up():
+            return None
+    except Exception:
+        return None
+    try:
+        runtime = read_llama_runtime() or {}
+    except Exception:
+        runtime = {}
+    models_dir = paths.models_dir if paths is not None else MODELS_DIR
+    model = str(runtime.get("model") or "").strip()
+    if model:
+        path = Path(model)
+        try:
+            rel = path.resolve().relative_to(models_dir.resolve())
+            if rel.parts:
+                return rel.parts[0]
+        except (OSError, ValueError):
+            pass
+        if path.suffix.lower() == ".gguf" and path.parent.name:
+            return path.parent.name
+        if path.name:
+            return path.name
+    profile = str(runtime.get("profile") or "").strip()
+    if profile:
+        try:
+            from select_model import folder_for_choice
+
+            folder = folder_for_choice(profile, models_dir=models_dir)
+            if folder:
+                return folder
+        except Exception:
+            pass
+    return None
+
+
 def _loaded_folder() -> str | None:
     try:
         from images.jobs import loaded_tabby_name
 
         name = loaded_tabby_name()
-        return str(name) if name else None
+        if name:
+            return str(name)
     except Exception:
-        return None
+        pass
+    return _llama_loaded_folder()
 
 
 def read_job(paths: ModelPaths | None = None) -> dict | None:
@@ -1201,6 +1258,7 @@ def library_llms(paths: ModelPaths | None = None, loaded: str | None = None) -> 
         children = list(p.models_dir.iterdir())
     except OSError:
         return rows
+    loaded_key = _loaded_match_key(loaded)
     for child in sorted(children, key=lambda path: path.name.lower()):
         if not child.is_dir():
             continue
@@ -1228,7 +1286,7 @@ def library_llms(paths: ModelPaths | None = None, loaded: str | None = None) -> 
                 "size_bytes": library_size(child),
                 "profile": None if embed else (entry.get("alias") or None),
                 "pretty": pretty,
-                "loaded": (not embed) and loaded == child.name,
+                "loaded": (not embed) and bool(loaded_key) and loaded_key == child.name.lower(),
                 "catalog_id": catalog_folders.get(child.name),
                 "local_profile": bool(entry.get("local")),
                 "max_seq_len": entry.get("max_seq_len"),
@@ -2346,7 +2404,7 @@ def set_profile_context(body: dict, paths: ModelPaths | None = None) -> dict:
         "alias": existing,
         "folder": folder,
         "max_seq_len": seq,
-        "loaded": bool(loaded_name and loaded_name == folder),
+        "loaded": bool(loaded_name and _loaded_match_key(loaded_name) == folder.lower()),
     }
 
 
@@ -2414,7 +2472,7 @@ def set_profile_vision(body: dict, paths: ModelPaths | None = None) -> dict:
         "alias": existing,
         "folder": folder,
         "vision": enabled,
-        "loaded": bool(loaded_name and loaded_name == folder),
+        "loaded": bool(loaded_name and _loaded_match_key(loaded_name) == folder.lower()),
     }
 
 
@@ -2463,7 +2521,7 @@ def set_profile_safe_mode(body: dict, paths: ModelPaths | None = None) -> dict:
         "alias": existing,
         "folder": folder,
         "safe_mode": enabled,
-        "loaded": bool(loaded_name and loaded_name == folder),
+        "loaded": bool(loaded_name and _loaded_match_key(loaded_name) == folder.lower()),
     }
 
 
@@ -2599,7 +2657,7 @@ def delete_model(
             raise ModelsError("Path is outside the models directory")
         if not dest.exists():
             raise ModelsError(f"{folder} is not installed", 404)
-        if loaded_name == folder:
+        if loaded_name and _loaded_match_key(loaded_name) == folder.lower():
             raise ModelsError("Unload this model before deleting it", 409)
         extras = _local_profiles_for_folder(folder, p)
         if dest.is_dir():
