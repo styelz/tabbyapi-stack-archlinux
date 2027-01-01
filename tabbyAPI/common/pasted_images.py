@@ -25,9 +25,9 @@ DATA_URI_RE = re.compile(
 SAVE_COMMAND_RE = re.compile(
     r"(?is)(?:"
     r"(?:save|export|write)\s+(?:this|the|that|it)\s+(?:pasted\s+)?"
-    r"(?:image|screenshot|picture|photo|png)"
+    r"(?:image|screenshot|picture|photo|png)\b"
     r"|(?:save|export)\s+(?:the\s+)?(?:pasted\s+)?"
-    r"(?:image|screenshot|picture|photo)\s+(?:to|as|into)"
+    r"(?:image|screenshot|picture|photo)\s+(?:to|as|into)\b"
     r"|(?:save|export)\s+(?:this|it)\s+(?:to|as)\s+\S+"
     r")"
 )
@@ -199,15 +199,28 @@ def prune_saved_images(keep: int = MAX_SAVED_IMAGES) -> list[Path]:
     return removed
 
 
+def _is_paste_file(path: Path) -> bool:
+    """True for a chat paste, not a Comfy generated-*.png in the same folder."""
+    name = path.name
+    if name.startswith("generated-"):
+        return False
+    if name.startswith("latest"):
+        return is_real_image(path)
+    return is_real_image(path)
+
+
 def latest_image() -> Optional[Path]:
     if is_real_image(LATEST):
         return LATEST
+    jpg = LATEST.with_suffix(".jpg")
+    if is_real_image(jpg):
+        return jpg
     if not SAVE_DIR.exists():
         return None
     newest = None
     newest_mtime = 0.0
     for path in SAVE_DIR.iterdir():
-        if path.is_file() and is_real_image(path):
+        if path.is_file() and _is_paste_file(path):
             mtime = path.stat().st_mtime
             if mtime > newest_mtime:
                 newest = path

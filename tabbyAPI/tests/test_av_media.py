@@ -325,6 +325,18 @@ class AvMediaTests(unittest.TestCase):
         self.assertIn("![](/v1/images/generated-20260919-042559-1.mp4)", text)
         self.assertNotIn("Here's the picture.", text)
 
+    def test_css_animations_are_not_a_video_ask(self):
+        from images.plan import plan_mixed_site_media, site_asks_for_video
+
+        ask = (
+            "Build a multi-page website with hover animations, "
+            "animated statistics, and scroll-triggered animations. "
+            "Generate hero images for the pages."
+        )
+        self.assertFalse(site_asks_for_video(ask))
+        dests = [row["output_path"] for row in plan_mixed_site_media(ask)]
+        self.assertNotIn("videos/clip.mp4", dests)
+
     def test_site_ask_plans_image_audio_and_video(self):
         from images.plan import plan_mixed_site_media, site_wants_generated_media
 

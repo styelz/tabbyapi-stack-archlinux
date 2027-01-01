@@ -584,6 +584,16 @@ class ChatJsStopQueueSteerTests(unittest.TestCase):
         self.assertIn("opts.agent = replayAgent", self.src)
         self.assertIn("normalizeAgent((opts && opts.agent) || codeAgent)", self.src)
         self.assertIn("activityFromPrompt(outboundText, sendAgent)", self.src)
+        activity = self.src.split("function activityFromPrompt")[1].split(
+            "function visibleAnswerText"
+        )[0]
+        self.assertIn("promptWantsFileWork(raw)", activity)
+        self.assertIn("String(agent || \"\").trim()", activity)
+        self.assertIn("function jobForThisTurn(job)", self.src)
+        poll = self.src.split("function startStatusPoll")[1].split(
+            "function startStackWaitClock"
+        )[0]
+        self.assertIn("jobForThisTurn(data && data.job)", poll)
         self.assertIn("AGENT_EMPTY_NUDGE", self.src)
         self.assertIn("AGENT_CLAIM_NUDGE", self.src)
         self.assertIn("AGENT_WORK_NUDGE", self.src)

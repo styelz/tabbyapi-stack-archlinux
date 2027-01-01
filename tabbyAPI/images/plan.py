@@ -93,7 +93,8 @@ SITE_IMAGE_ASK_RE = re.compile(
     r"(?is)\b(?:images?|pictures?|photos?|pics?|pngs?|logo|hero(?:\s+photo)?)\b"
 )
 SITE_VIDEO_ASK_RE = re.compile(
-    r"(?is)\b(?:videos?|clips?|mp4|animations?)\b|\bwan:"
+    r"(?is)\b(?:videos?|clips?|mp4)\b|\bwan:"
+    r"|\b(?:generate|render|make|create)\b.{0,40}\b(?:video|clip|animation)s?\b"
 )
 SITE_AUDIO_ASK_RE = re.compile(
     r"(?is)\b(?:audio|sfx|sound(?:\s*effects?)?)\b"

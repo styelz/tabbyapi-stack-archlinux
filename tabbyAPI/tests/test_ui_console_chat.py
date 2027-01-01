@@ -347,6 +347,29 @@ class SlashCommandTests(unittest.TestCase):
         self.assertIn("not installed", text)
         self.assertIn("Models page", text)
 
+    def test_website_save_image_assets_does_not_return_a_paste(self):
+        ask = (
+            "DESIGN AND BUILD a complete multi-page website.\n"
+            "Use ONLY:\n"
+            "- PHP 8+\n"
+            "/index.php\n"
+            "GENERATE THE IMAGES AND SAVE THEM TO THE PROJECT.\n"
+            "3. Generate and save image assets where supported."
+        )
+        self.assertIsNone(handle_if_requested(self._req(ask)))
+
+    def test_slash_php_path_is_not_an_unknown_model(self):
+        self.assertIsNone(handle_if_requested(self._req("/index.php")))
+
+    def test_save_this_image_still_returns_the_paste_url(self):
+        with mock.patch(
+            "common.phrase_switch.pasted_download_text",
+            return_value="The pasted image is on this API host",
+        ):
+            result = handle_if_requested(self._req("save this image"))
+        self.assertIsNotNone(result)
+        self.assertIn("pasted image", result.choices[0].message.content)
+
     def test_console_chat_uses_dropdown_switch_path(self):
         from pathlib import Path
 

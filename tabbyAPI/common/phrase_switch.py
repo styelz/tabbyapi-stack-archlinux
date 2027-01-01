@@ -275,8 +275,8 @@ _ATTACHMENT_INNER_RE = re.compile(
     r"(?is)<attachment\b[^>]*>(.*?)</attachment>"
 )
 SAVE_IMAGE_RE = re.compile(
-    r"(?is)\b(save|write|export|download)\b.*\b(image|screenshot|png|jpe?g|photo|picture)\b"
-    r"|\b(image|screenshot|png|jpe?g|photo|picture)\b.*\b(save|write|export|download)\b"
+    r"(?is)\b(save|write|export|download)\b.{0,40}\b(image|screenshot|png|jpe?g|photo|picture)\b"
+    r"|\b(image|screenshot|png|jpe?g|photo|picture)\b.{0,40}\b(save|write|export|download)\b"
 )
 CLIPBOARD_HINT_MARK = "The pasted image lives on the TabbyAPI host, not this workspace."
 
@@ -814,6 +814,9 @@ def switch_token(data: ChatCompletionRequest) -> Optional[str]:
     if match:
         name = match.group("name")
         if name.lower() in _SLASH_RESERVED:
+            return None
+        # /index.php is a project path, not a model alias.
+        if "." in name or "/" in name:
             return None
         return name
     return None
@@ -1578,7 +1581,8 @@ def inject_clipboard_save_hint(
     data: ChatCompletionRequest, api_base: Optional[str] = None
 ) -> None:
     """Tell the model to download the paste from this API when the user asked to save."""
-    if not SAVE_IMAGE_RE.search(last_user_text(data)):
+    text = last_user_text(data)
+    if is_coding_task(text) or not SAVE_IMAGE_RE.search(text):
         return
     hint = clipboard_save_hint(api_base)
     for message in reversed(data.messages or []):
@@ -2382,12 +2386,35 @@ def image_ready_response(
     return text_response(data, text)
 
 
+def _coding_brief_is_not_a_phrase(data: ChatCompletionRequest) -> bool:
+    """True when a website/HTML ask only looks like a stack command.
+
+    Line scans otherwise treat ``Use ONLY:`` as ``use <model>`` and
+    ``/index.php`` as a slash profile.
+    """
+    query = last_user_text(data).strip()
+    if not query or not is_coding_task(query):
+        return False
+    if (
+        HELP_RE.match(query)
+        or LIST_RE.match(query)
+        or RESTART_RE.match(query)
+        or SWITCH_RE.match(query)
+        or SLASH_PROFILE_RE.match(query)
+        or is_save_image_request(query)
+    ):
+        return False
+    return True
+
+
 def handle_if_requested(
     data: ChatCompletionRequest,
     api_base: Optional[str] = None,
     *,
     defer_switch: bool = False,
 ):
+    if _coding_brief_is_not_a_phrase(data):
+        return None
     if is_help_request(data):
         return text_response(data, help_text(api_base=api_base))
     if is_list_request(data):
@@ -2403,7 +2430,9 @@ def handle_if_requested(
         return text_response(data, restart_reply_text())
 
     query = last_user_text(data)
-    if is_save_image_request(query):
+    # Website briefs often say "generate and save image assets". That is a
+    # coding turn, not a request to hand back the last clipboard paste.
+    if is_save_image_request(query) and not is_coding_task(query):
         return text_response(data, pasted_download_text(query, api_base or public_api_base()))
 
     name = requested_profile(data)

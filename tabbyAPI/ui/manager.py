@@ -405,6 +405,8 @@ async def stack_status(request=None, username: str = "") -> dict[str, Any]:
                 "wait_text": getattr(job, "wait_text", None),
                 "prompt": getattr(job, "prompt", None),
                 "started_at": getattr(job, "started_at", None),
+                "owner": getattr(job, "owner", None),
+                "chat_id": getattr(job, "chat_id", None),
             }
         comfy_unit = unit_active("comfyui")
         job_phase = (job_info or {}).get("phase")

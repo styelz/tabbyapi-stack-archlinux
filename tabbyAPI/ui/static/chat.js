@@ -11267,7 +11267,11 @@ function mountChat(root) {
       const name = sw[1];
       return { label: `Loading ${name}`, kind: "switch", processing: true, target: name };
     }
-    if (isBuildPromptText(raw) || looksLikeCodeProjectPrompt(raw)) {
+    if (
+      isBuildPromptText(raw)
+      || looksLikeCodeProjectPrompt(raw)
+      || (String(agent || "").trim() && promptWantsFileWork(raw))
+    ) {
       return { label: "Building", kind: "chat", processing: true };
     }
     const refusesImages =
@@ -13467,6 +13471,17 @@ function mountChat(root) {
     return rest;
   }
 
+  function jobForThisTurn(job) {
+    if (!job) return null;
+    const jobChat = String(job.chat_id || "").trim();
+    if (!jobChat) return job;
+    const here = String(flightChatId || store.activeId || "").trim();
+    const chat = store.chats.find((item) => item.id === here);
+    const root = workspaceId(chat) || here;
+    if (jobChat === here || jobChat === root) return job;
+    return null;
+  }
+
   function startStatusPoll(working, kind) {
     let stopped = false;
     async function tick() {
@@ -13492,7 +13507,7 @@ function mountChat(root) {
           return;
         }
         if (kind === "image" || (working && working.heldJobId)) {
-          const job = data && data.job;
+          const job = jobForThisTurn(data && data.job);
           const next = labelForJob(job);
           const note = detailForJob(job);
           if (next) working.setActivity(next, { processing: true, note });

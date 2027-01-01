@@ -117,6 +117,31 @@ class PastedImageTests(unittest.TestCase):
         self.assertNotIn("curl ", text)
         self.assertNotIn("/mnt/d/", text)
 
+    def test_save_image_assets_is_not_a_paste_save(self):
+        self.assertFalse(
+            pasted_images.is_save_image_request(
+                "Generate and save image assets where supported."
+            )
+        )
+        self.assertFalse(
+            pasted_images.is_save_image_request(
+                "GENERATE THE IMAGES AND SAVE THEM TO THE PROJECT."
+            )
+        )
+        self.assertTrue(pasted_images.is_save_image_request("save this image"))
+        self.assertTrue(
+            pasted_images.is_save_image_request("save the screenshot to notes/shot.png")
+        )
+        self.assertTrue(pasted_images.is_save_image_request("save image as logo.png"))
+
+    def test_latest_image_ignores_generated_pngs(self):
+        paste = self.folder / "20260101T000000-1-aaaaaaaaaaaaaaaa.png"
+        paste.write_bytes(PNG_BYTES)
+        generated = self.folder / "generated-latest.png"
+        generated.write_bytes(PNG_BYTES + b"gen")
+        found = pasted_images.latest_image()
+        self.assertEqual(found, paste)
+
     def test_pasted_image_path_stays_in_folder(self):
         (self.folder / "latest.png").write_bytes(PNG_BYTES)
         self.assertEqual(
