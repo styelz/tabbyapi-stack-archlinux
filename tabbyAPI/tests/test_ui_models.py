@@ -329,6 +329,21 @@ class LibraryAndDeleteTests(unittest.TestCase):
                 "Qwen4-35B-A3B-OBLITERATED-Looped-Q4_K_M-GGUF",
             )
 
+    def test_loaded_folder_ignores_sidecar_llama_dummy_id(self):
+        runtime = {
+            "model": "/models/Qwen4-35B-A3B-OBLITERATED-Looped-Q4_K_M-GGUF/shard.gguf",
+            "profile": "qwen4",
+        }
+        with mock.patch("images.jobs.loaded_tabby_name", return_value="gpt-4o"), mock.patch(
+            "common.llama_runtime.llama_up", return_value=True
+        ), mock.patch("common.llama_runtime.read_llama_runtime", return_value=runtime), mock.patch.object(
+            ui_models, "MODELS_DIR", Path("/models")
+        ):
+            self.assertEqual(
+                ui_models._loaded_folder(),
+                "Qwen4-35B-A3B-OBLITERATED-Looped-Q4_K_M-GGUF",
+            )
+
     def test_delete_refuses_loaded_llama_folder(self):
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)

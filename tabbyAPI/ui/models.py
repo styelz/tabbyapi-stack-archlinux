@@ -573,6 +573,11 @@ def _llama_loaded_folder(paths: ModelPaths | None = None) -> str | None:
 
 
 def _loaded_folder() -> str | None:
+    # The public UI runs in the sidecar, where loaded_tabby_name() is the
+    # llama.cpp dummy id (gpt-4o) rather than the models/ folder.
+    llama_folder = _llama_loaded_folder()
+    if llama_folder:
+        return llama_folder
     try:
         from images.jobs import loaded_tabby_name
 
@@ -581,7 +586,7 @@ def _loaded_folder() -> str | None:
             return str(name)
     except Exception:
         pass
-    return _llama_loaded_folder()
+    return None
 
 
 def read_job(paths: ModelPaths | None = None) -> dict | None:
