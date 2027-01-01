@@ -1479,6 +1479,60 @@ def _workspace_still_path(username: str, chat_id: str, source: str) -> str:
     return str(dest)
 
 
+def _job_dests(job: Any) -> list[str]:
+    return [
+        str(getattr(item, "output_path", "") or "")
+        for item in getattr(job, "items", None) or []
+        if getattr(item, "output_path", "")
+    ]
+
+
+def _chat_job_dests(username: str, chat_id: str) -> list[str]:
+    from images.jobs import _same_code_workspace, active_mcp_image_job
+
+    busy = active_mcp_image_job()
+    if not busy:
+        return []
+    owner = str(getattr(busy, "owner", "") or "").strip()
+    chat = str(getattr(busy, "chat_id", "") or "").strip()
+    if owner != str(username or "").strip():
+        return []
+    if chat and chat != str(chat_id or "").strip():
+        if not _same_code_workspace(owner, chat, chat_id):
+            return []
+    return _job_dests(busy)
+
+
+def _requested_generate_dests(items: list[dict]) -> list[str]:
+    from images.paths import safe_rel_png_path
+
+    dests: list[str] = []
+    for row in items:
+        raw = str(row.get("output_path") or "").strip()
+        if not raw:
+            continue
+        dest = safe_rel_png_path(raw)
+        if dest and dest not in dests:
+            dests.append(dest)
+    return dests
+
+
+def _join_dests(dests: list[str]) -> str:
+    return ", ".join(dests)
+
+
+def _src_hint(dests: list[str]) -> str:
+    if len(dests) == 1:
+        return (
+            f"Point img src, video src, or audio src at {dests[0]}. "
+            "Do not Write the media file."
+        )
+    return (
+        "Point img src, video src, or audio src at those paths. "
+        "Do not Write the media files."
+    )
+
+
 def _queue_generate(
     username: str,
     chat_id: str,
@@ -1500,6 +1554,7 @@ def _queue_generate(
         row["source_image"] = resolved
     from images.jobs import queue_code_media_job
 
+    before = _chat_job_dests(username, chat_id)
     try:
         job, status = queue_code_media_job(
             owner=username,
@@ -1513,37 +1568,60 @@ def _queue_generate(
             "Tool error",
             "The GPU is busy with another job. Wait for it to finish, then try again.",
         )
-    dests = [
-        str(getattr(item, "output_path", "") or "")
-        for item in getattr(job, "items", None) or []
-        if getattr(item, "output_path", "")
-    ]
+    dests = _job_dests(job)
     stills = [
         dest
         for dest in dests
         if Path(dest).suffix.lower() in _STILL_SUFFIXES
     ]
-    first = dests[0] if dests else "images/generated.png"
+    before_set = set(before)
+    requested = _requested_generate_dests(items)
+    added = [dest for dest in dests if dest not in before_set]
+    already = [dest for dest in requested if dest in before_set]
+    if status == "already":
+        added = []
+        if not already:
+            already = requested or dests[-1:]
+    elif status == "coding":
+        added = dests or requested
+        already = []
+    named = added or already or dests or requested or ["images/generated.png"]
     extra = {}
     if dests:
         extra["dests"] = ",".join(dests)
     if stills:
         extra["images"] = ",".join(stills)
-    _note_change(change, "generate", first, **extra)
-    listed = ", ".join(dests) if dests else first
-    if status == "appended":
+    if added:
+        extra["added"] = ",".join(added)
+    if already:
+        extra["already"] = ",".join(already)
+    _note_change(change, "generate", named[0], **extra)
+    count = len(dests)
+    queued_n = f"{count} dest{'s' if count != 1 else ''} on this chat's GPU job"
+    if status == "already" or (already and not added):
+        listed = _join_dests(already or named)
+        verb = "is" if len(already or named) == 1 else "are"
         return (
             "Queuing media",
-            f"Added to this chat's GPU job. Dest paths: {listed}. "
-            "Point img src, video src, or audio src at those paths. "
-            "Do not Write the media files.",
+            f"{listed} {verb} already queued. Write or wire the page. "
+            "Do not call GenerateImage again for "
+            f"{'that dest' if len(already or named) == 1 else 'those dests'}.",
         )
-    return (
-        "Queuing media",
-        f"Queued {listed} for the GPU. Point img src, video src, or audio src "
-        "at those paths. Do not Write the media files. Comfy starts after this "
-        "coding pass, or on the next reply if the page already exists.",
-    )
+    listed = _join_dests(added or named)
+    parts = [f"Queued {listed}."]
+    if already:
+        already_listed = _join_dests(already)
+        verb = "is" if len(already) == 1 else "are"
+        parts.append(f"{already_listed} {verb} already queued.")
+    if status == "appended" or count > len(added or named):
+        parts.append(f"{queued_n}.")
+    parts.append(_src_hint(added or named))
+    if status == "coding":
+        parts.append(
+            "Comfy starts after this coding pass, or on the next reply if "
+            "the page already exists."
+        )
+    return "Queuing media", " ".join(parts)
 
 
 def _ffprobe_missing(code: int, output: str) -> bool:

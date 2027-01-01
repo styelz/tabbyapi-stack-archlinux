@@ -1602,7 +1602,7 @@ async def ui_workspace_preview(
     wanted = str(body.get("path") or "")
     entry = site_entry(_user, cid, wanted)
     if not entry:
-        raise HTTPException(404, "No page to open yet. Ask for an HTML file first.")
+        raise HTTPException(404, "No page to open yet. Ask for an HTML or PHP file first.")
     token = mint(_user, cid)
     base = f"code/{quote(_user, safe='')}/{quote(cid, safe='')}/{token}/"
     return {"ok": True, "base": base, "path": entry, "url": base + quote(entry)}
@@ -1972,6 +1972,9 @@ async def ui_workspace_clear(chat_id: str, _user: str = Depends(require_ui_user)
     cid = safe_name(raw)
     delete_workspace(_user, cid)
     drop_chat(_user, cid)
+    from ui.php_preview import drop_chat as drop_php_preview
+
+    drop_php_preview(_user, cid)
     shell.drop_chat(_user, cid)
     lsp.drop_chat(_user, cid)
     forget_workspace(_user, raw)
@@ -2034,7 +2037,11 @@ async def ui_code_preview_storage(
     return Response(status_code=204, headers=STORAGE_CORS)
 
 
-@router.get("/code/{username}/{chat_id}/{token}/{path:path}", include_in_schema=False)
+@router.api_route(
+    "/code/{username}/{chat_id}/{token}/{path:path}",
+    methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"],
+    include_in_schema=False,
+)
 async def ui_code_preview(
     request: Request, username: str, chat_id: str, token: str, path: str = ""
 ):
@@ -2043,24 +2050,83 @@ async def ui_code_preview(
     Deliberately not cookie-authenticated: the sandbox CSP gives this document
     an opaque origin, and such a document does not send SameSite=Lax cookies
     with its own subresource requests.
+
+    HTML projects stay static files. A workspace with PHP runs in that chat's
+    container so ``index.php`` executes instead of downloading as source.
     """
+    from ui.php_preview import PhpPreviewError, looks_like_html, proxy_php
     from ui.preview import (
         STORAGE_ROUTE,
         html_preview_bytes,
+        html_preview_text,
         is_html_name,
         persist_url_for,
         spa_fallback_rels,
     )
-    from ui.workspace import guess_media_type, resolve_preview_file, site_entry
+    from ui.workspace import (
+        guess_media_type,
+        resolve_preview_file,
+        site_entry,
+        workspace_has_php,
+    )
 
     user, cid = _preview_owner(username, chat_id, token)
     rel = path or ""
+    php_site = workspace_has_php(user, cid)
     # Starlette has already redirected a missing trailing slash, so an empty
     # path here means the directory form.
     if not rel or rel.endswith("/"):
-        rel = f"{rel}index.html"
+        if php_site:
+            php_index = f"{rel}index.php"
+            html_index = f"{rel}index.html"
+            try:
+                resolve_preview_file(user, cid, php_index)
+                rel = php_index
+            except (FileNotFoundError, ValueError):
+                rel = html_index
+        else:
+            rel = f"{rel}index.html"
     if rel == STORAGE_ROUTE or rel.endswith(f"/{STORAGE_ROUTE}"):
         raise HTTPException(404, "File not found.")
+    if php_site:
+        if request.method not in {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"}:
+            raise HTTPException(405, "Method not allowed.")
+        body = await request.body()
+        try:
+            status, php_headers, content = await asyncio.to_thread(
+                proxy_php,
+                username=user,
+                chat_id=cid,
+                method=request.method,
+                rel=rel,
+                query=str(request.url.query or ""),
+                headers={key: value for key, value in request.headers.items()},
+                body=body,
+                request_path=str(request.url.path or ""),
+            )
+        except PhpPreviewError as exc:
+            raise HTTPException(502, str(exc)) from exc
+        media = ""
+        headers = {}
+        for key, value in php_headers.items():
+            if key.lower() == "content-type":
+                media = value
+                continue
+            headers[key] = value
+        headers.update(_preview_headers(request))
+        if looks_like_html(media, content):
+            content = html_preview_text(
+                content.decode("utf-8", "replace"),
+                username=user,
+                chat_id=cid,
+                persist_url=persist_url_for(rel),
+            )
+            headers["Content-Type"] = "text/html; charset=utf-8"
+        elif media:
+            headers["Content-Type"] = media
+        return Response(content=content, status_code=status, headers=headers)
+    if request.method not in {"GET", "HEAD"}:
+        raise HTTPException(405, "Method not allowed.")
     try:
         file_path = resolve_preview_file(user, cid, rel)
     except ValueError as exc:
@@ -2076,7 +2142,7 @@ async def ui_code_preview(
                 continue
         if file_path is None:
             # Root of a project that keeps its page elsewhere, e.g. site/index.html.
-            entry = site_entry(user, cid) if rel == "index.html" else ""
+            entry = site_entry(user, cid) if rel in {"index.html", "index.php"} else ""
             if not entry:
                 raise HTTPException(404, "File not found.") from exc
             return RedirectResponse(f"{request.url.path}{quote(entry)}", status_code=307)

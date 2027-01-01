@@ -4060,6 +4060,12 @@ button.chip {
 .think-image-progress-dests li.is-done::before {
   background: var(--ok);
 }
+.agent-step-queue .think-image-progress-dests {
+  margin-top: 0.25rem;
+}
+.think-image-progress-dests li.is-already {
+  opacity: 0.78;
+}
 .think-body p { margin: 0 0 0.4em; }
 .think-body p:last-child { margin-bottom: 0; }
 .think-body ul,

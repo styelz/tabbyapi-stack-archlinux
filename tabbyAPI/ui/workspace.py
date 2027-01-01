@@ -55,7 +55,7 @@ TEXT_SUFFIXES = frozenset(
         ".conf",
     }
 )
-PAGE_SUFFIXES = frozenset({".html", ".htm"})
+PAGE_SUFFIXES = frozenset({".html", ".htm", ".php"})
 # Agent Delete may not drop these, even if the user names the exact path.
 CORE_KEEP_SUFFIXES = frozenset(
     {".html", ".htm", ".css", ".js", ".mjs", ".jsx", ".ts", ".tsx"}
@@ -570,7 +570,18 @@ def site_entry(username: str, chat_id: str, wanted: str = "") -> str:
         return ask
     if "index.html" in pages:
         return "index.html"
+    if "index.php" in pages:
+        return "index.php"
     return sorted(pages, key=lambda page: (page.count("/"), page))[0]
+
+
+def workspace_has_php(username: str, chat_id: str) -> bool:
+    """True when this project has a PHP file the preview should execute."""
+    root = workspace_root(username, chat_id, create=False)
+    for path in _iter_files(root):
+        if path.suffix.lower() == ".php":
+            return True
+    return False
 
 
 _VOID_TAGS = frozenset(

@@ -10,6 +10,7 @@ from sidecar.llama_adapter import (
     adapt_chat_payload,
     completion_tokens_from_sse_line,
     cut_at_stop,
+    prompt_progress_usage,
     rewrite_sse_line,
 )
 
@@ -233,10 +234,27 @@ class LlamaAdapterTests(unittest.TestCase):
         )
         self.assertTrue(body["chat_template_kwargs"]["enable_thinking"])
 
-    def test_rewrite_sse_drops_prefill_progress(self):
+    def test_rewrite_sse_turns_prefill_progress_into_prompt_usage(self):
         line, in_think = rewrite_sse_line(
             'data: {"choices":[{"delta":{"role":"assistant","content":null}}],'
             '"prompt_progress":{"total":120,"cache":0,"processed":32,"time_ms":800}}',
+            in_think=False,
+        )
+        self.assertFalse(in_think)
+        event = json.loads(line[5:].strip())
+        self.assertEqual(event["usage"]["prompt_tokens"], 120)
+        self.assertEqual(event["usage"]["completion_tokens"], 0)
+        self.assertEqual(event["usage"]["total_tokens"], 120)
+        self.assertEqual(event["choices"][0]["delta"], {})
+        self.assertEqual(
+            prompt_progress_usage({"prompt_progress": {"total": 18698}}),
+            {"prompt_tokens": 18698, "completion_tokens": 0, "total_tokens": 18698},
+        )
+
+    def test_rewrite_sse_drops_empty_prefill_progress(self):
+        line, in_think = rewrite_sse_line(
+            'data: {"choices":[{"delta":{"role":"assistant","content":null}}],'
+            '"prompt_progress":{"total":0,"cache":0,"processed":0,"time_ms":10}}',
             in_think=False,
         )
         self.assertEqual(line, "")

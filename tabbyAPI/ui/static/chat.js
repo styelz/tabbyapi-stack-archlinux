@@ -1140,7 +1140,11 @@ function mountChat(root) {
     return !data.tabby_model && mode !== "llama";
   }
 
+  let liveContext = null;
+
   function usageFromChat(chat, list) {
+    const live = liveContextUsage(chat && chat.id);
+    if (live) return live;
     const stored = cloneUsage(chat && chat.usage);
     if (stored) return stored;
     const used = estimateTokensFromMessages(list || (chat && chat.messages) || []);
@@ -1159,7 +1163,13 @@ function mountChat(root) {
     const chat = activeChat();
     const list = chat && chat.id === store.activeId ? messages : (chat && chat.messages);
     const usage = usageFromChat(chat, list);
-    if (chat && usage.estimated && usage.total_tokens > 0 && !cloneUsage(chat.usage)) {
+    if (
+      chat
+      && usage.estimated
+      && usage.total_tokens > 0
+      && !cloneUsage(chat.usage)
+      && !(liveContext && liveContext.chatId === chat.id)
+    ) {
       chat.usage = usage;
     }
     TabbyUI.paintContextUsage({
@@ -1175,6 +1185,139 @@ function mountChat(root) {
     const id = chatId || store.activeId;
     const chat = store.chats.find((item) => item.id === id);
     if (chat) chat.usage = usage;
+    if (liveContext && liveContext.chatId === id) {
+      if (usage.prompt_tokens > 0) {
+        liveContext.prompt_tokens = usage.prompt_tokens;
+        liveContext.promptExact = true;
+      }
+      if (usage.completion_tokens > 0) {
+        liveContext.completion_tokens = Math.max(
+          liveContext.completion_tokens,
+          usage.completion_tokens
+        );
+        liveContext.completionExact = true;
+      }
+      liveContext.estimated = Boolean(usage.estimated);
+    }
+    if (id === store.activeId) paintActiveContext();
+  }
+
+  function liveContextUsage(chatId) {
+    if (!liveContext || !chatId || liveContext.chatId !== chatId) return null;
+    const prompt = Math.max(0, Math.round(liveContext.prompt_tokens || 0));
+    const completion = Math.max(0, Math.round(liveContext.completion_tokens || 0));
+    const total = prompt + completion;
+    if (total <= 0) return null;
+    return {
+      prompt_tokens: prompt,
+      completion_tokens: completion,
+      total_tokens: total,
+      estimated: Boolean(liveContext.estimated),
+    };
+  }
+
+  function liveTokensFromText(text) {
+    const n = String(text || "").length;
+    if (n <= 0) return 0;
+    return Math.max(1, Math.round(n / 4));
+  }
+
+  function liveTokensFromToolCalls(calls) {
+    if (!Array.isArray(calls) || !calls.length) return 0;
+    let chars = 0;
+    calls.forEach((call) => {
+      const fn = (call && call.function) || {};
+      chars += String((fn && fn.name) || (call && call.name) || "").length;
+      const args = fn && fn.arguments != null ? fn.arguments : (call && call.arguments);
+      if (typeof args === "string") chars += args.length;
+      else if (args && typeof args === "object") chars += JSON.stringify(args).length;
+    });
+    return chars > 0 ? Math.max(1, Math.round(chars / 4)) : 1;
+  }
+
+  function paintLiveContext() {
+    if (liveContext && liveContext.chatId === store.activeId) paintActiveContext();
+  }
+
+  function beginLiveContext(chatId) {
+    const id = chatId || store.activeId;
+    const chat = store.chats.find((item) => item.id === id);
+    const list = liveMessages(id);
+    const stored = cloneUsage(chat && chat.usage);
+    const estimatedPrompt = estimateTokensFromMessages(list || []);
+    const prompt = stored && stored.total_tokens > 0 ? stored.total_tokens : estimatedPrompt;
+    liveContext = {
+      chatId: id,
+      prompt_tokens: Math.max(0, prompt),
+      completion_tokens: 0,
+      estimated: !(stored && stored.total_tokens > 0),
+      promptExact: false,
+      completionExact: false,
+    };
+    paintLiveContext();
+  }
+
+  function noteLivePrompt(raw) {
+    if (!liveContext) return;
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n <= 0) return;
+    liveContext.prompt_tokens = Math.round(n);
+    liveContext.promptExact = true;
+    liveContext.estimated = false;
+    paintLiveContext();
+  }
+
+  function noteLiveCompletion(raw, absolute) {
+    if (!liveContext) return;
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n < 0) return;
+    const next = absolute
+      ? Math.round(n)
+      : liveContext.completion_tokens + Math.round(n);
+    if (next < liveContext.completion_tokens) return;
+    liveContext.completion_tokens = next;
+    if (absolute) liveContext.completionExact = true;
+    paintLiveContext();
+  }
+
+  function noteLiveStreamText(text) {
+    if (!liveContext || liveContext.completionExact) return;
+    const add = liveTokensFromText(text);
+    if (add > 0) noteLiveCompletion(add, false);
+  }
+
+  function noteLiveStreamTools(calls) {
+    if (!liveContext || liveContext.completionExact) return;
+    const add = liveTokensFromToolCalls(calls);
+    if (add > 0) noteLiveCompletion(add, false);
+  }
+
+  function takeStreamUsage(raw, chatId) {
+    const usage = cloneUsage(raw);
+    if (!usage) return;
+    const id = chatId || store.activeId;
+    if (liveContext && liveContext.chatId === id) {
+      if (usage.prompt_tokens > 0) noteLivePrompt(usage.prompt_tokens);
+      if (usage.completion_tokens > 0) {
+        noteLiveCompletion(usage.completion_tokens, true);
+        applyUsage(usage, id);
+      }
+      return;
+    }
+    applyUsage(usage, id);
+  }
+
+  function settleLiveContext(chatId) {
+    if (!liveContext) return;
+    if (chatId && liveContext.chatId !== chatId) return;
+    const id = liveContext.chatId;
+    const live = liveContextUsage(id);
+    const exact = Boolean(liveContext.promptExact || liveContext.completionExact);
+    liveContext = null;
+    if (live && (exact || live.completion_tokens > 0)) {
+      applyUsage(live, id);
+      return;
+    }
     if (id === store.activeId) paintActiveContext();
   }
 
@@ -1218,12 +1361,23 @@ function mountChat(root) {
     );
   }
 
+  function assistantHasToolCalls(item) {
+    return Boolean(item && Array.isArray(item.tool_calls) && item.tool_calls.length);
+  }
+
+  function assistantTurnFinished(item) {
+    if (!item || item.role !== "assistant") return false;
+    if (assistantHasToolCalls(item)) return false;
+    return true;
+  }
+
   function awaitsAnswer(chat) {
     const list = (chat && chat.messages) || [];
     for (let i = list.length - 1; i >= 0; i -= 1) {
       const item = list[i];
       if (!item || isHiddenUserTurn(item)) continue;
-      if (item.role === "assistant") return false;
+      if (item.role === "tool" || assistantHasToolCalls(item)) continue;
+      if (assistantTurnFinished(item)) return false;
       if (item.role === "user") return userTurnHasContent(item);
     }
     return false;
@@ -2867,7 +3021,7 @@ function mountChat(root) {
       const target = row && row.page ? row.path : filesEntry;
       filesSiteBtn.setAttribute(
         "aria-label",
-        target ? `Open ${target}` : "No HTML page yet"
+        target ? `Open ${target}` : "No page yet"
       );
     }
     if (filesPreviewBtn) {
@@ -7455,7 +7609,7 @@ function mountChat(root) {
     if (!previewOpen || !browserTabs.length) {
       const page = previewPagePath(wanted);
       if (!filesEntry && !page && !wanted) {
-        throw new Error("No page is open in the preview browser. Write an HTML file first.");
+        throw new Error("No page is open in the preview browser. Write an HTML or PHP file first.");
       }
       await showPreview({ path: wanted || page });
     } else if (wanted) {
@@ -7720,7 +7874,7 @@ function mountChat(root) {
     opts = opts || {};
     const wanted = previewPagePath(opts.path);
     if (!filesEntry && !wanted) {
-      addBubble("assistant", "Error: No page to open yet. Ask for an HTML file first.");
+      addBubble("assistant", "Error: No page to open yet. Ask for an HTML or PHP file first.");
       return;
     }
     const chatId = activeWorkspaceId();
@@ -11413,6 +11567,7 @@ function mountChat(root) {
   const STOPPED_NOTE = "Generation stopped.";
   const EMPTY_REPLY_NOTE = "(empty reply)";
   const CODE_WRITE_TOOLS = /write|strreplace|search_replace|replace_in_file|apply_patch|edit_notebook|edit_file/i;
+  const CODE_GENERATE_TOOLS = /generateimage|generateaudio|generatevideo|generate_image|generate_audio|generate_video/i;
 
   function stepToolArgs(step) {
     const raw = step && step.args;
@@ -11450,7 +11605,107 @@ function mountChat(root) {
     );
   }
 
+  function splitDestList(raw) {
+    return String(raw || "")
+      .split(",")
+      .map((part) => part.trim().replace(/\\/g, "/").replace(/^\/+/, ""))
+      .filter(Boolean);
+  }
+
+  function generateArgDests(step) {
+    const args = stepToolArgs(step);
+    const dests = [];
+    const push = (value) => {
+      const path = String(value || "").trim().replace(/\\/g, "/").replace(/^\/+/, "");
+      if (path && !dests.includes(path)) dests.push(path);
+    };
+    push(args.output_path);
+    if (Array.isArray(args.images)) {
+      args.images.forEach((row) => {
+        if (row && typeof row === "object") push(row.output_path);
+      });
+    }
+    return dests;
+  }
+
+  function isGenerateQueueStep(step) {
+    if (!step || step.type === "generate-queue") return step && step.type === "generate-queue";
+    if (step.type && step.type !== "tool") return false;
+    const name = String((step && (step.name || step.label)) || "");
+    const label = String((step && step.label) || "");
+    if (CODE_GENERATE_TOOLS.test(name) || CODE_GENERATE_TOOLS.test(label)) return true;
+    return /^queuing media$/i.test(label) && Boolean(
+      (step.change && step.change.kind === "generate")
+      || generateArgDests(step).length
+    );
+  }
+
+  function generateQueueTitle(step) {
+    const dests = Array.isArray(step && step.dests) ? step.dests : [];
+    if (!dests.length) return step && step.pending ? "Queuing media" : "Image queue";
+    const stills = dests.every((path) => IMAGE_SUFFIXES.has(fileSuffix(path)));
+    if (dests.length === 1) return `Queued ${dests[0]}`;
+    return stills ? `Image queue · ${dests.length} dests` : `GPU queue · ${dests.length} dests`;
+  }
+
+  function collapseGenerateQueueSteps(list) {
+    const src = Array.isArray(list) ? list : [];
+    const dests = [];
+    const already = [];
+    let pending = false;
+    let sawGenerate = false;
+    const remember = (path) => {
+      const dest = String(path || "").trim();
+      if (dest && !dests.includes(dest)) dests.push(dest);
+    };
+    src.forEach((step) => {
+      if (!isGenerateQueueStep(step) || (step && step.type === "generate-queue")) return;
+      sawGenerate = true;
+      if (!String((step && step.result) || "").trim()) pending = true;
+      const change = (step && step.change) || {};
+      const jobDests = splitDestList(change.dests || change.images);
+      if (jobDests.length) {
+        dests.length = 0;
+        jobDests.forEach(remember);
+      } else {
+        generateArgDests(step).forEach(remember);
+        splitDestList(change.added).forEach(remember);
+      }
+      splitDestList(change.already).forEach((path) => {
+        remember(path);
+        if (!already.includes(path)) already.push(path);
+      });
+      if (/already queued/i.test(String((step && step.result) || ""))) {
+        generateArgDests(step).forEach((path) => {
+          remember(path);
+          if (!already.includes(path)) already.push(path);
+        });
+      }
+    });
+    if (!sawGenerate) return src.slice();
+    const queue = {
+      type: "generate-queue",
+      dests,
+      already,
+      pending,
+    };
+    const out = [];
+    let inserted = false;
+    src.forEach((step) => {
+      if (isGenerateQueueStep(step) && step.type !== "generate-queue") {
+        if (!inserted) {
+          out.push(queue);
+          inserted = true;
+        }
+        return;
+      }
+      out.push(step);
+    });
+    return out;
+  }
+
   function compactToolTitle(step) {
+    if (step && step.type === "generate-queue") return generateQueueTitle(step);
     const name = String((step && (step.name || step.label)) || "Tool");
     const path = toolStepPath(step);
     const result = String((step && step.result) || "").trim();
@@ -11463,6 +11718,14 @@ function mountChat(root) {
       if (/^updated\b/i.test(result) || /^editing\b/i.test(label)) return `Updated ${path}`;
       if (result || /^wrote\b/i.test(label)) return `Wrote ${path}`;
       return `Writing ${path}`;
+    }
+    if (isGenerateQueueStep(step)) {
+      const dests = splitDestList(
+        (step.change && (step.change.added || step.change.dests || step.change.images)) || ""
+      );
+      if (dests.length === 1) return `Queued ${dests[0]}`;
+      if (dests.length > 1) return generateQueueTitle({ dests, pending: !result });
+      return label || name;
     }
     return label || name;
   }
@@ -11705,11 +11968,16 @@ function mountChat(root) {
       const blob = [
         answerText,
         reasoningText,
-        ...steps.map((step) => [step.content, toolStepPath(step), step.result].filter(Boolean).join("\n")),
+        ...steps.map((step) => [
+          step.content,
+          toolStepPath(step),
+          step.result,
+          step.change && (step.change.dests || step.change.images || step.change.added),
+        ].filter(Boolean).join("\n")),
       ].join("\n");
       const found = [];
       const seen = new Set();
-      const re = /\b(images\/[\w.-]+\.(?:png|jpe?g|webp|gif))\b/gi;
+      const re = /\b((?:[\w.-]+\/)*images\/[\w./-]+\.(?:png|jpe?g|webp|gif))\b/gi;
       let match;
       while ((match = re.exec(blob))) {
         const path = String(match[1] || "").replace(/\\/g, "/");
@@ -11820,8 +12088,32 @@ function mountChat(root) {
       return settledLabel({ kind, target, reasoning: reasoningText, answer: answerText });
     }
 
+    function renderGenerateQueue(step) {
+      const dests = Array.isArray(step && step.dests) ? step.dests : [];
+      const already = new Set(Array.isArray(step && step.already) ? step.already : []);
+      const row = document.createElement("div");
+      row.className = "agent-step agent-step-queue";
+      const title = document.createElement("div");
+      title.className = "agent-step-head";
+      title.textContent = generateQueueTitle(step);
+      row.appendChild(title);
+      if (dests.length) {
+        const list = document.createElement("ul");
+        list.className = "think-image-progress-dests";
+        dests.forEach((path) => {
+          const item = document.createElement("li");
+          if (already.has(path)) item.classList.add("is-already");
+          item.textContent = already.has(path) ? `${path} · already queued` : path;
+          list.appendChild(item);
+        });
+        row.appendChild(list);
+      }
+      return row;
+    }
+
     function renderAgentStep(step) {
       const kind = String((step && step.type) || "");
+      if (kind === "generate-queue") return renderGenerateQueue(step);
       if (kind === "said" || kind === "thought") {
         const stepText = String((step && step.content) || "");
         const shown = kind === "thought" ? tabbyCollapseStutter(stepText) : stepText;
@@ -12022,8 +12314,12 @@ function mountChat(root) {
       return true;
     }
 
+    function thoughtDisplaySteps() {
+      return collapseGenerateQueueSteps(steps).filter(stepIsVisible);
+    }
+
     function visibleStepCount() {
-      return steps.filter(stepIsVisible).length;
+      return thoughtDisplaySteps().length;
     }
 
     function paintStepCount() {
@@ -12108,10 +12404,18 @@ function mountChat(root) {
     let thoughtStepSig = "";
 
     function thoughtStepsSignature() {
-      return steps.filter(stepIsVisible).map((step) => {
+      return thoughtDisplaySteps().map((step) => {
         const kind = String((step && step.type) || "");
         if (kind === "said" || kind === "thought") {
           return `${kind}:${String((step && step.content) || "").length}`;
+        }
+        if (kind === "generate-queue") {
+          return [
+            kind,
+            (step.dests || []).join(","),
+            (step.already || []).join(","),
+            step.pending ? "1" : "0",
+          ].join(":");
         }
         return [
           kind,
@@ -12182,7 +12486,7 @@ function mountChat(root) {
       const keepScroll = thought.scrollTop;
       pinningThought = true;
       thought.innerHTML = "";
-      steps.forEach((step) => {
+      thoughtDisplaySteps().forEach((step) => {
         const row = renderAgentStep(step);
         if (row) thought.appendChild(row);
       });
@@ -12652,6 +12956,120 @@ function mountChat(root) {
     return note;
   }
 
+  function toolCallDisplay(call) {
+    const fn = (call && call.function) || {};
+    const name = String(fn.name || (call && call.name) || "Tool").trim() || "Tool";
+    let args = fn.arguments != null ? fn.arguments : (call && call.arguments);
+    if (typeof args === "string") {
+      try {
+        args = args ? JSON.parse(args) : {};
+      } catch {
+        args = { raw: args };
+      }
+    }
+    if (!args || typeof args !== "object") args = {};
+    return { id: call && call.id, name, args };
+  }
+
+  function takeMatchingToolResult(tools, call) {
+    const list = Array.isArray(tools) ? tools : [];
+    const wantId = String((call && call.id) || "").trim();
+    if (wantId) {
+      const byId = list.findIndex((item) => String((item && item.tool_call_id) || "") === wantId);
+      if (byId >= 0) return list.splice(byId, 1)[0];
+    }
+    const wantName = String((call && call.name) || "").trim().toLowerCase();
+    if (wantName) {
+      const byName = list.findIndex((item) => String((item && item.name) || "").trim().toLowerCase() === wantName);
+      if (byName >= 0) return list.splice(byName, 1)[0];
+    }
+    return list.length ? list.shift() : null;
+  }
+
+  function assistantRunView(list, start, end) {
+    const run = [];
+    for (let i = start; i < end; i += 1) {
+      const item = list[i];
+      if (item && (item.role === "assistant" || item.role === "tool")) {
+        run.push({ item, idx: i });
+      }
+    }
+    if (!run.length) return null;
+    const last = run[run.length - 1];
+    if (
+      last.item.role === "assistant"
+      && Array.isArray(last.item.steps)
+      && last.item.steps.length
+      && !assistantHasToolCalls(last.item)
+    ) {
+      return {
+        idx: last.idx,
+        content: last.item.content,
+        reasoning: last.item.reasoning,
+        extra: last.item,
+      };
+    }
+    const steps = [];
+    const usedTools = new Set();
+    let content = "";
+    let reasoning = "";
+    let extra = last.item.role === "assistant" ? last.item : {};
+    let idx = last.idx;
+    run.forEach((row, rowIdx) => {
+      const item = row.item;
+      if (item.role !== "assistant") return;
+      idx = row.idx;
+      extra = item;
+      if (item.reasoning) {
+        reasoning = String(item.reasoning);
+        steps.push({ type: "thought", content: reasoning });
+      }
+      const spoken = visibleAnswerText(item.content);
+      if (spoken && !assistantHasToolCalls(item)) {
+        content = item.content;
+      } else if (spoken) {
+        steps.push({ type: "said", content: item.content });
+      }
+      const following = [];
+      for (let n = rowIdx + 1; n < run.length && run[n].item.role === "tool"; n += 1) {
+        following.push(run[n].item);
+        usedTools.add(run[n].idx);
+      }
+      (item.tool_calls || []).forEach((raw) => {
+        const call = toolCallDisplay(raw);
+        const tool = takeMatchingToolResult(following, call);
+        const step = {
+          type: "tool",
+          name: call.name,
+          label: call.name,
+          args: call.args,
+          result: tool ? String(tool.content || "") : "",
+        };
+        if (tool && (tool.imagePreview || tool.imageData)) {
+          step.imagePreview = tool.imagePreview || tool.imageData;
+        }
+        steps.push(step);
+      });
+    });
+    run.forEach((row) => {
+      if (row.item.role !== "tool" || usedTools.has(row.idx)) return;
+      steps.push({
+        type: "tool",
+        name: row.item.name || "Tool",
+        label: row.item.name || "Tool",
+        result: String(row.item.content || ""),
+        imagePreview: row.item.imagePreview || row.item.imageData,
+      });
+    });
+    if (!steps.length && !visibleAnswerText(content) && !reasoning) return null;
+    return {
+      idx,
+      content,
+      reasoning,
+      extra: Object.assign({}, extra, { steps }),
+    };
+  }
+
   function renderLog(stickToEnd) {
     if (logSizeObs) {
       logSizeObs.disconnect();
@@ -12660,15 +13078,23 @@ function mountChat(root) {
     log.replaceChildren();
     const branchNote = renderBranchNote();
     if (branchNote) log.appendChild(branchNote);
-    messages.forEach((item, idx) => {
+    for (let idx = 0; idx < messages.length; idx += 1) {
+      const item = messages[idx];
+      if (!item) continue;
       if (item.role === "user") {
-        if (isHiddenUserTurn(item)) return;
+        if (isHiddenUserTurn(item)) continue;
         addBubble("user", item.content, false, null, idx, item);
-      } else if (item.role === "assistant") {
-        if (Array.isArray(item.tool_calls) && item.tool_calls.length) return;
-        addBubble("assistant", item.content, false, item.reasoning, idx, item);
+        continue;
       }
-    });
+      if (item.role !== "assistant" && item.role !== "tool") continue;
+      let end = idx + 1;
+      while (end < messages.length && messages[end] && (messages[end].role === "assistant" || messages[end].role === "tool")) {
+        end += 1;
+      }
+      const view = assistantRunView(messages, idx, end);
+      if (view) addBubble("assistant", view.content, false, view.reasoning, view.idx, view.extra);
+      idx = end - 1;
+    }
     if (inFlight && store.activeId === flightChatId && flightWorking && flightWorking.isLive()) {
       log.appendChild(flightWorking.node);
       watchLogChild(flightWorking.node);
@@ -13449,6 +13875,8 @@ function mountChat(root) {
         continue;
       }
       if (json.usage) onEvent({ usage: json.usage });
+      if (json.timings) onEvent({ timings: json.timings });
+      if (json.prompt_progress) onEvent({ prompt_progress: json.prompt_progress });
       if (json.model) onEvent({ model: json.model });
       const choice = json.choices?.[0] || {};
       const delta = choice.delta || {};
@@ -14564,6 +14992,8 @@ function mountChat(root) {
     if (raw.created === "1" || raw.created === true) change.created = true;
     if (raw.dests) change.dests = String(raw.dests);
     if (raw.images) change.images = String(raw.images);
+    if (raw.added) change.added = String(raw.added);
+    if (raw.already) change.already = String(raw.already);
     return change;
   }
 
@@ -14763,6 +15193,7 @@ function mountChat(root) {
       SAMPLER_KEYS.forEach((key) => {
         if (!streamResume && settings[key] != null) body[key] = settings[key];
       });
+      beginLiveContext(chatId);
       try {
         const response = await fetch(TabbyUI.path("chat"), {
           method: "POST",
@@ -14775,6 +15206,7 @@ function mountChat(root) {
           poll.stop();
           working.stopClock();
           finishChecklistBuild({ chatId, stopped: true });
+          settleLiveContext(chatId);
           persist();
           window.location.href = TabbyUI.path("login");
           return;
@@ -14793,6 +15225,7 @@ function mountChat(root) {
             poll.stop();
             if (working.discard) working.discard();
             finishChecklistBuild({ chatId, stopped: true });
+            settleLiveContext(chatId);
             persist();
             if (detail.safe_mode) {
               await TabbyUI.alertSafeModeAgent(TabbyUI.lastGpuStatus, detail);
@@ -14836,6 +15269,7 @@ function mountChat(root) {
             if (looksLikeImageReply(assembled)) finishChecklistBuild({ chatId, stopped: false });
           }
           if (data.usage) applyUsage(data.usage, chatId);
+          settleLiveContext(chatId);
         } else {
           const reader = response.body.getReader();
           const decoder = new TextDecoder();
@@ -14862,7 +15296,16 @@ function mountChat(root) {
                   if (working.beginImageHold) working.beginImageHold();
                 }
               }
-              if (event.usage) applyUsage(event.usage, chatId);
+              if (event.usage) takeStreamUsage(event.usage, chatId);
+              if (event.prompt_progress && event.prompt_progress.total) {
+                noteLivePrompt(event.prompt_progress.total);
+              }
+              if (event.timings) {
+                if (event.timings.prompt_n) noteLivePrompt(event.timings.prompt_n);
+                if (event.timings.predicted_n != null) {
+                  noteLiveCompletion(event.timings.predicted_n, true);
+                }
+              }
               if (event.comment && event.comment.includes("tabby-context-usage:")) {
                 const raw = String(event.comment)
                   .split(/\r?\n/)
@@ -14871,7 +15314,7 @@ function mountChat(root) {
                   .pop() || "";
                 const json = raw.replace(/^[\s\S]*tabby-context-usage:\s*/i, "");
                 try {
-                  applyUsage(JSON.parse(json), chatId);
+                  takeStreamUsage(JSON.parse(json), chatId);
                 } catch {
                   /* ignore */
                 }
@@ -14912,16 +15355,21 @@ function mountChat(root) {
                   advanceChecklistFromTool(event.step, chatId);
                 }
               }
-              if (event.tool_calls) toolCalls = mergeToolCallDeltas(toolCalls, event.tool_calls);
+              if (event.tool_calls) {
+                toolCalls = mergeToolCallDeltas(toolCalls, event.tool_calls);
+                noteLiveStreamTools(event.tool_calls);
+              }
               if (event.reasoning) {
                 hideStackQueue(working, { label: "Thinking", processing: false });
                 reasoning += event.reasoning;
                 working.setReasoning(reasoning);
+                noteLiveStreamText(event.reasoning);
               }
               if (visibleAnswerText(event.content)) {
                 hideStackQueue(working, { label: activity.label || "Thinking", processing: false });
                 assembled += event.content;
                 working.setAnswer(assembled);
+                noteLiveStreamText(event.content);
                 if (sendAgent === "plan") ingestLivePlanChecklist(assembled, chatId);
                 if (planChecklistBuilding) {
                   applyChecklistDoneLines(assembled, chatId);
@@ -14933,6 +15381,7 @@ function mountChat(root) {
                 // Preserve whitespace-only chunks for final assembly without
                 // promoting an empty bubble.
                 assembled += event.content;
+                noteLiveStreamText(event.content);
               }
             });
           }
@@ -14944,6 +15393,7 @@ function mountChat(root) {
             assembled = `Error: ${streamError}`;
           }
           if (activity.kind === "restart") activity.kind = "chat";
+          settleLiveContext(chatId);
         }
         break;
       } catch (err) {
@@ -15300,6 +15750,7 @@ function mountChat(root) {
       finishChecklistBuild({ chatId, stopped: userStopped });
     }
     if (flightWorking === working) flightWorking = null;
+    settleLiveContext(chatId);
     paintRunStatus();
     if (chatMode(store.chats.find((item) => item.id === chatId)) === "code") {
       if (chatsShareWorkspace(chatId)) refreshFiles();
@@ -17489,6 +17940,7 @@ function mountChat(root) {
       return;
     }
     const chatId = String(queue.chat_id || "").trim();
+    if (chatId) await refreshChatFromServer(chatId);
     if (chatId) {
       const exists = store.chats.some((item) => item.id === chatId);
       const target = store.chats.find((item) => item.id === chatId);

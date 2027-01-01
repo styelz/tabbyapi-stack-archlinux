@@ -247,6 +247,42 @@ def oneshot_args(username: str, chat_id: str, command: str) -> list[str]:
     return argv
 
 
+def container_ip(username: str, chat_id: str) -> str:
+    """Bridge IP for this chat's container, or empty when it has none."""
+    name = container_name(username, chat_id)
+    raw = _inspect_field(
+        name,
+        "{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}",
+    )
+    if not raw:
+        return ""
+    for part in raw.split():
+        if part and part != "<no value>":
+            return part
+    return ""
+
+
+def exec_detached(username: str, chat_id: str, argv: list[str]) -> None:
+    """Start a background process in this chat's container."""
+    ensure_container(username, chat_id)
+    uid, gid = _uid_gid()
+    cmd = [
+        docker_bin(),
+        "exec",
+        "-d",
+        "-u",
+        f"{uid}:{gid}",
+        "-w",
+        WORK_DIR,
+    ]
+    for pair in _sandbox_env_pairs(username):
+        cmd.extend(["-e", pair])
+    cmd.extend([container_name(username, chat_id), *argv])
+    proc = _run(cmd, timeout=30)
+    if proc.returncode != 0:
+        raise CodeboxError(_docker_error(proc, "could not start a container process"))
+
+
 def exec_args(username: str, chat_id: str, argv: list[str]) -> list[str]:
     uid, gid = _uid_gid()
     out = [

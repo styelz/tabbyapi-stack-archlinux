@@ -135,6 +135,10 @@ def is_html_name(name: str) -> bool:
     return Path(name).suffix.lower() in {".html", ".htm"}
 
 
+def is_php_name(name: str) -> bool:
+    return Path(name).suffix.lower() == ".php"
+
+
 def spa_fallback_rels(rel: str) -> list[str]:
     """Extra preview paths to try when a hash/history route has no file."""
     posix = str(rel or "").replace("\\", "/").lstrip("/")
@@ -143,7 +147,12 @@ def spa_fallback_rels(rel: str) -> list[str]:
     name = posix.rsplit("/", 1)[-1]
     if "." in name:
         return []
-    out: list[str] = [f"{posix}/index.html", "index.html"]
+    out: list[str] = [
+        f"{posix}/index.html",
+        f"{posix}/index.php",
+        "index.html",
+        "index.php",
+    ]
     seen: set[str] = set()
     uniq: list[str] = []
     for item in out:
@@ -571,12 +580,20 @@ def inject_browser_shim(html: str) -> str:
     return _inject_after_open(html, _BROWSER_MARK, _browser_shim())
 
 
-def html_preview_bytes(
-    path: Path, *, username: str, chat_id: str, persist_url: str
+def html_preview_text(
+    text: str, *, username: str, chat_id: str, persist_url: str
 ) -> bytes:
-    text = path.read_text(encoding="utf-8", errors="replace")
     # Browser shim last so it sits first in <head> and patches window.open
     # before page scripts (storage injects first, then this prepends).
     text = inject_storage_shim(text, load_storage(username, chat_id), persist_url)
     text = inject_browser_shim(text)
     return text.encode("utf-8")
+
+
+def html_preview_bytes(
+    path: Path, *, username: str, chat_id: str, persist_url: str
+) -> bytes:
+    text = path.read_text(encoding="utf-8", errors="replace")
+    return html_preview_text(
+        text, username=username, chat_id=chat_id, persist_url=persist_url
+    )

@@ -566,10 +566,20 @@ class ChatJsStopQueueSteerTests(unittest.TestCase):
         self.assertIn('id="context-chip"', html_src)
         self.assertIn("paintContextUsage(", utils_src)
         self.assertIn("if (json.usage) onEvent({ usage: json.usage })", self.src)
+        self.assertIn("if (json.timings) onEvent({ timings: json.timings })", self.src)
+        self.assertIn("if (json.prompt_progress) onEvent({ prompt_progress: json.prompt_progress })", self.src)
         self.assertIn("tabby-context-usage:", self.src)
         self.assertIn("function applyUsage(", self.src)
         self.assertIn("function paintActiveContext(", self.src)
         self.assertIn("function cloneUsage(", self.src)
+        self.assertIn("function beginLiveContext(", self.src)
+        self.assertIn("function takeStreamUsage(", self.src)
+        self.assertIn("function settleLiveContext(", self.src)
+        self.assertIn("function noteLiveStreamText(", self.src)
+        self.assertIn("beginLiveContext(chatId)", self.src)
+        self.assertIn("takeStreamUsage(event.usage, chatId)", self.src)
+        self.assertIn("noteLiveStreamText(event.content)", self.src)
+        self.assertIn("settleLiveContext(chatId)", self.src)
         self.assertIn(".context-usage-widget", css)
         self.assertIn(".progress-arc", css)
         self.assertIn("closeContextMenu()", app_src)
@@ -663,6 +673,20 @@ class ChatJsStopQueueSteerTests(unittest.TestCase):
         self.assertIn("writeResultIsEcho(step, path)", self.src)
         self.assertIn("if (row) thought.appendChild(row)", self.src)
         self.assertIn("draft !== lastText", self.src)
+
+    def test_code_generate_queue_grows_as_one_list(self):
+        css = CHAT_CSS.read_text(encoding="utf-8")
+        self.assertIn("function collapseGenerateQueueSteps(list)", self.src)
+        self.assertIn("function thoughtDisplaySteps()", self.src)
+        self.assertIn("thoughtDisplaySteps().forEach((step) => {", self.src)
+        self.assertIn('kind === "generate-queue"', self.src)
+        self.assertIn("already queued", self.src)
+        self.assertIn("Image queue · ${dests.length} dests", self.src)
+        self.assertIn("if (raw.added) change.added = String(raw.added);", self.src)
+        self.assertIn("if (raw.already) change.already = String(raw.already);", self.src)
+        self.assertNotIn("Added to this chat's GPU job", self.src)
+        self.assertIn(".agent-step-queue .think-image-progress-dests", css)
+        self.assertIn(".think-image-progress-dests li.is-already", css)
 
     def test_agent_diff_widget(self):
         self.assertIn("function renderAgentDiffWidget(", self.src)
@@ -1004,6 +1028,72 @@ class ReasoningOnlyReplyTests(unittest.TestCase):
         self.assertLess(reasoning_at, empty_at)
         self.assertIn("showAnswer(displayAnswer(reasoningText), reasoningText)", window)
 
+    def test_reload_keeps_code_tool_replies_and_steps(self):
+        render = self.src.split("function renderLog(stickToEnd)", 1)[1].split(
+            "function loadChat(", 1
+        )[0]
+        self.assertNotIn(
+            "if (Array.isArray(item.tool_calls) && item.tool_calls.length) return;",
+            render,
+        )
+        self.assertIn("assistantRunView(messages, idx, end)", render)
+        self.assertIn("function assistantRunView(list, start, end)", self.src)
+        self.assertIn("function assistantHasToolCalls(item)", self.src)
+        self.assertIn("if (item.role === \"tool\" || assistantHasToolCalls(item)) continue;", self.src)
+        resume = self.src.split("async function resumeLiveFlight()", 1)[1].split(
+            "// ---- Mount code modules ----", 1
+        )[0]
+        self.assertIn("if (chatId) await refreshChatFromServer(chatId);", resume)
+        node = __import__("shutil").which("node")
+        if not node:
+            self.skipTest("node is not installed")
+        helpers = (
+            "function visibleAnswerText(text) { return String(text || \"\").trim(); }\n"
+            "function assistantHasToolCalls"
+            + self.src.split("function assistantHasToolCalls", 1)[1].split(
+                "\n  function awaitsAnswer", 1
+            )[0]
+            + "\nfunction toolCallDisplay"
+            + self.src.split("function toolCallDisplay", 1)[1].split(
+                "\n  function renderLog", 1
+            )[0]
+        )
+        script = helpers + r"""
+const finished = assistantRunView([
+  { role: "user", content: "build it" },
+  { role: "assistant", content: "", tool_calls: [{ id: "c1", function: { name: "Write", arguments: "{\"path\":\"a.css\"}" } }] },
+  { role: "tool", name: "Write", tool_call_id: "c1", content: "Wrote a.css" },
+  { role: "assistant", content: "Done.", steps: [{ type: "tool", name: "Write", result: "Wrote a.css" }] },
+], 1, 4);
+const live = assistantRunView([
+  { role: "assistant", content: "", reasoning: "plan", tool_calls: [{ id: "c2", function: { name: "Read", arguments: "{\"path\":\"a.css\"}" } }] },
+  { role: "tool", name: "Read", tool_call_id: "c2", content: "body{}" },
+  { role: "assistant", content: "", tool_calls: [{ id: "c3", function: { name: "Write", arguments: "{\"path\":\"b.css\"}" } }] },
+], 0, 3);
+process.stdout.write(JSON.stringify({
+  finishedSteps: (finished.extra.steps || []).map((step) => step.name || step.type),
+  finishedContent: finished.content,
+  liveSteps: (live.extra.steps || []).map((step) => [step.type, step.name || "", step.result || ""]),
+}));
+"""
+        proc = __import__("subprocess").run(
+            [node, "-e", script],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["finishedContent"], "Done.")
+        self.assertEqual(payload["finishedSteps"], ["Write"])
+        self.assertEqual(
+            payload["liveSteps"],
+            [
+                ["thought", "", ""],
+                ["tool", "Read", "body{}"],
+                ["tool", "Write", ""],
+            ],
+        )
+
     def test_reload_shows_saved_reasoning_when_content_is_blank(self):
         start = self.src.index("turn.append(head, thought, imageProgress);")
         window = self.src[start : start + 450]
@@ -1015,6 +1105,49 @@ class ReasoningOnlyReplyTests(unittest.TestCase):
         window = self.src[start : start + 220]
         self.assertIn("thought", window)
         self.assertIn("content: replyBody", self.src[start : start + 400])
+
+
+class LiveContextUsageTests(unittest.TestCase):
+    def setUp(self):
+        self.src = CHAT_JS.read_text(encoding="utf-8")
+
+    def test_live_helpers_raise_the_count_during_a_reply(self):
+        self.assertIn("function liveTokensFromText(text)", self.src)
+        self.assertIn("function liveTokensFromToolCalls(calls)", self.src)
+        node = __import__("shutil").which("node")
+        if not node:
+            self.skipTest("node is not installed")
+        helpers = (
+            "function liveTokensFromText"
+            + self.src.split("function liveTokensFromText", 1)[1].split(
+                "\n  function paintLiveContext", 1
+            )[0]
+        )
+        script = helpers + """
+const prompt = 18698;
+let completion = 0;
+completion += liveTokensFromText("Write");
+completion += liveTokensFromText(" styles");
+completion += liveTokensFromToolCalls([{function:{name:"Write",arguments:"{\\"path\\":\\"style.css\\"}"}}]);
+const mid = prompt + completion;
+process.stdout.write(JSON.stringify({
+  text: liveTokensFromText("abcd"),
+  empty: liveTokensFromText(""),
+  mid,
+  rose: mid > prompt,
+}));
+"""
+        proc = __import__("subprocess").run(
+            [node, "-e", script],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["text"], 1)
+        self.assertEqual(payload["empty"], 0)
+        self.assertTrue(payload["rose"])
+        self.assertGreater(payload["mid"], 18698)
 
 
 if __name__ == "__main__":

@@ -430,6 +430,24 @@ def _delta_reasoning_from_think(text: str, in_think: bool) -> tuple[str, str, bo
     return reasoning, content, in_think
 
 
+def prompt_progress_usage(event: dict[str, Any]) -> dict[str, int] | None:
+    """Prompt-window usage from a llama.cpp prefill progress event."""
+    progress = event.get("prompt_progress") if isinstance(event, dict) else None
+    if not isinstance(progress, dict):
+        return None
+    try:
+        total = int(progress.get("total") or 0)
+    except (TypeError, ValueError):
+        return None
+    if total <= 0:
+        return None
+    return {
+        "prompt_tokens": total,
+        "completion_tokens": 0,
+        "total_tokens": total,
+    }
+
+
 def _sse_has_text(event: dict[str, Any]) -> bool:
     choices = event.get("choices")
     if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
@@ -464,7 +482,18 @@ def rewrite_sse_line(
     if not isinstance(event, dict):
         return line, in_think
     if event.get("prompt_progress") and not _sse_has_text(event):
-        return "", in_think
+        usage = prompt_progress_usage(event)
+        if not usage:
+            return "", in_think
+        # Keep the chat context chip on this request's prompt size while
+        # llama.cpp is still prefilling. Empty role/content deltas stay hidden.
+        payload = {
+            "id": event.get("id") or "",
+            "object": event.get("object") or "chat.completion.chunk",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": None}],
+            "usage": usage,
+        }
+        return "data: " + json.dumps(payload), in_think
     choices = event.get("choices")
     if not isinstance(choices, list) or not choices:
         return line, in_think

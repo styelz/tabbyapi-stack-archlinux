@@ -52,7 +52,10 @@ class PreviewTests(unittest.TestCase):
         self.assertEqual(again, out)
 
     def test_spa_fallback_rels_for_hash_routes(self):
-        self.assertEqual(preview.spa_fallback_rels("movies"), ["movies/index.html", "index.html"])
+        self.assertEqual(
+            preview.spa_fallback_rels("movies"),
+            ["movies/index.html", "movies/index.php", "index.html", "index.php"],
+        )
         self.assertEqual(preview.spa_fallback_rels("index.html"), [])
         self.assertEqual(preview.spa_fallback_rels("js/app.js"), [])
         self.assertEqual(preview.spa_fallback_rels("about/"), [])
@@ -101,6 +104,16 @@ class PreviewTests(unittest.TestCase):
     def test_guess_media_type_webp(self):
         self.assertEqual(workspace.guess_media_type(Path("images/logo.webp")), "image/webp")
         self.assertEqual(workspace.guess_media_type(Path("images/hero.png")), "image/png")
+
+    def test_site_entry_opens_index_php_when_there_is_no_html(self):
+        workspace.write_text("u", "c", "index.php", "<?php echo 'hi';")
+        self.assertEqual(workspace.site_entry("u", "c"), "index.php")
+        self.assertTrue(workspace.workspace_has_php("u", "c"))
+
+    def test_site_entry_keeps_index_html_ahead_of_php(self):
+        workspace.write_text("u", "c", "index.html", "<p>html</p>")
+        workspace.write_text("u", "c", "index.php", "<?php echo 'php';")
+        self.assertEqual(workspace.site_entry("u", "c"), "index.html")
 
 
 def _chrome_bin() -> str:

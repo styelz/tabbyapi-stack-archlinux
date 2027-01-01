@@ -1508,7 +1508,7 @@ def queue_code_media_job(
     """Remember dests for this Code chat. Does not start Comfy.
 
     handle() writes the page first, then launches. Never attaches another
-    conversation's in-flight job.
+    conversation's in-flight job. Status is coding, appended, already, or busy.
     """
     new_items = _new_items(items=items)
     if not new_items:
@@ -1546,7 +1546,7 @@ def queue_code_media_job(
             if str(item.output_path or "") not in have
         ]
         if not fresh:
-            return busy, "appended"
+            return busy, "already"
         can_append = busy.status == "coding" or busy.accepting
         cap = _batch_cap(owner=owner_name, chat_id=chat_name or busy_chat)
         if can_append and busy.count + sum(

@@ -98,18 +98,19 @@ class GenerateToolTests(unittest.TestCase):
 
     def test_generate_image_binds_this_chat(self):
         job = mock.Mock()
-        job.items = [mock.Mock(output_path="images/hero.png")]
-        with mock.patch(
-            "images.jobs.queue_code_media_job",
-            return_value=(job, "coding"),
-        ) as queued:
-            label, result, change = code_agent.execute_tool(
-                "alice",
-                "c1",
-                "GenerateImage",
-                {"prompt": "qwen-image: Cafe logo", "output_path": "images/logo.png"},
-                agent="agent",
-            )
+        job.items = [mock.Mock(output_path="images/logo.png")]
+        with mock.patch("images.jobs.active_mcp_image_job", return_value=None):
+            with mock.patch(
+                "images.jobs.queue_code_media_job",
+                return_value=(job, "coding"),
+            ) as queued:
+                label, result, change = code_agent.execute_tool(
+                    "alice",
+                    "c1",
+                    "GenerateImage",
+                    {"prompt": "qwen-image: Cafe logo", "output_path": "images/logo.png"},
+                    agent="agent",
+                )
         queued.assert_called_once()
         kwargs = queued.call_args.kwargs
         self.assertEqual(kwargs["owner"], "alice")
@@ -117,9 +118,12 @@ class GenerateToolTests(unittest.TestCase):
         self.assertEqual(kwargs["items"][0]["output_path"], "images/logo.png")
         self.assertTrue(kwargs["items"][0]["prompt"].lower().startswith("qwen-image"))
         self.assertEqual(label, "Queuing media")
-        self.assertIn("images/hero.png", result)
+        self.assertIn("Queued images/logo.png", result)
+        self.assertNotIn("Dest paths:", result)
+        self.assertNotIn("Added to this chat's GPU job", result)
         self.assertEqual(change["kind"], "generate")
-        self.assertIn("images/hero.png", change["images"])
+        self.assertIn("images/logo.png", change["images"])
+        self.assertEqual(change["added"], "images/logo.png")
 
     def test_generate_does_not_attach_other_chat(self):
         from images import jobs
@@ -253,8 +257,64 @@ class GenerateToolTests(unittest.TestCase):
                     chat_id="this-chat",
                     items=[{"prompt": "hero again", "output_path": "images/hero.png"}],
                 )
-        self.assertEqual(status, "appended")
+        self.assertEqual(status, "already")
         self.assertEqual(len(job.items), 1)
+
+    def test_generate_append_result_names_only_the_new_dest(self):
+        existing = mock.Mock()
+        existing.owner = "alice"
+        existing.chat_id = "c1"
+        existing.items = [mock.Mock(output_path="images/hero.png")]
+        job = mock.Mock()
+        job.items = [
+            mock.Mock(output_path="images/hero.png"),
+            mock.Mock(output_path="images/logo.png"),
+        ]
+        with mock.patch("images.jobs.active_mcp_image_job", return_value=existing):
+            with mock.patch(
+                "images.jobs.queue_code_media_job",
+                return_value=(job, "appended"),
+            ):
+                label, result, change = code_agent.execute_tool(
+                    "alice",
+                    "c1",
+                    "GenerateImage",
+                    {"prompt": "a cafe logo", "output_path": "images/logo.png"},
+                    agent="agent",
+                )
+        self.assertEqual(label, "Queuing media")
+        self.assertIn("Queued images/logo.png", result)
+        self.assertIn("2 dests on this chat's GPU job", result)
+        self.assertNotIn("images/hero.png", result)
+        self.assertNotIn("Added to this chat's GPU job", result)
+        self.assertNotIn("Dest paths:", result)
+        self.assertEqual(change["added"], "images/logo.png")
+        self.assertEqual(change["dests"], "images/hero.png,images/logo.png")
+
+    def test_generate_already_queued_says_so(self):
+        job = mock.Mock()
+        job.owner = "alice"
+        job.chat_id = "c1"
+        job.items = [mock.Mock(output_path="images/hero.png")]
+        with mock.patch("images.jobs.active_mcp_image_job", return_value=job):
+            with mock.patch(
+                "images.jobs.queue_code_media_job",
+                return_value=(job, "already"),
+            ):
+                label, result, change = code_agent.execute_tool(
+                    "alice",
+                    "c1",
+                    "GenerateImage",
+                    {"prompt": "hero again", "output_path": "images/hero.png"},
+                    agent="agent",
+                )
+        self.assertEqual(label, "Queuing media")
+        self.assertIn("images/hero.png is already queued", result)
+        self.assertIn("Write or wire the page", result)
+        self.assertNotIn("Queued images/hero.png", result)
+        self.assertNotIn("Added to this chat's GPU job", result)
+        self.assertEqual(change["already"], "images/hero.png")
+        self.assertNotIn("added", change)
 
     def test_code_batch_cap_allows_more_than_twelve(self):
         from images import jobs
@@ -290,17 +350,18 @@ class GenerateToolTests(unittest.TestCase):
     def test_generate_busy_does_not_note_foreign_dests(self):
         job = mock.Mock()
         job.items = [mock.Mock(output_path="images/other.png")]
-        with mock.patch(
-            "images.jobs.queue_code_media_job",
-            return_value=(job, "busy"),
-        ):
-            label, result, change = code_agent.execute_tool(
-                "alice",
-                "c1",
-                "GenerateImage",
-                {"prompt": "a tree", "output_path": "images/tree.png"},
-                agent="agent",
-            )
+        with mock.patch("images.jobs.active_mcp_image_job", return_value=None):
+            with mock.patch(
+                "images.jobs.queue_code_media_job",
+                return_value=(job, "busy"),
+            ):
+                label, result, change = code_agent.execute_tool(
+                    "alice",
+                    "c1",
+                    "GenerateImage",
+                    {"prompt": "a tree", "output_path": "images/tree.png"},
+                    agent="agent",
+                )
         self.assertEqual(label, "Tool error")
         self.assertIn("busy", result.lower())
         self.assertEqual(change, {})
@@ -322,18 +383,19 @@ class GenerateToolTests(unittest.TestCase):
             job.items = [mock.Mock(output_path="videos/clip.mp4")]
             return job, "coding"
 
-        with mock.patch("images.jobs.queue_code_media_job", side_effect=fake_queue):
-            label, result, change = code_agent.execute_tool(
-                "alice",
-                "c1",
-                "GenerateVideo",
-                {
-                    "prompt": "gentle camera pan",
-                    "output_path": "videos/clip.mp4",
-                    "source_image": "images/hero.png",
-                },
-                agent="agent",
-            )
+        with mock.patch("images.jobs.active_mcp_image_job", return_value=None):
+            with mock.patch("images.jobs.queue_code_media_job", side_effect=fake_queue):
+                label, result, change = code_agent.execute_tool(
+                    "alice",
+                    "c1",
+                    "GenerateVideo",
+                    {
+                        "prompt": "gentle camera pan",
+                        "output_path": "videos/clip.mp4",
+                        "source_image": "images/hero.png",
+                    },
+                    agent="agent",
+                )
         self.assertEqual(label, "Queuing media")
         self.assertEqual(change["kind"], "generate")
         source = Path(captured["items"][0]["source_image"])
