@@ -138,6 +138,7 @@ def create_app(*, mount_stack: bool = True, intercept_chat: bool = True) -> Fast
 
         if full_path not in _PUBLIC_PROXY:
             await require_key(
+                request,
                 x_api_key=request.headers.get("x-api-key"),
                 authorization=request.headers.get("authorization"),
             )

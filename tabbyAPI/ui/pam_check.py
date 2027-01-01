@@ -11,7 +11,7 @@ import ctypes.util
 import sys
 
 
-def _pam_authenticate(username: str, password: str, service: str) -> bool:
+def _pam_authenticate(username: str, password: str, service: str, rhost: str = "") -> bool:
     libname = ctypes.util.find_library("pam") or "libpam.so.0"
     cname = ctypes.util.find_library("c") or "libc.so.6"
     try:
@@ -93,6 +93,9 @@ def _pam_authenticate(username: str, password: str, service: str) -> bool:
     pam_end = libpam.pam_end
     pam_end.restype = ctypes.c_int
     pam_end.argtypes = [PamHandle, ctypes.c_int]
+    pam_set_item = libpam.pam_set_item
+    pam_set_item.restype = ctypes.c_int
+    pam_set_item.argtypes = [PamHandle, ctypes.c_int, ctypes.c_char_p]
 
     status = pam_start(
         service.encode("utf-8"),
@@ -102,27 +105,34 @@ def _pam_authenticate(username: str, password: str, service: str) -> bool:
     )
     if status != PAM_SUCCESS:
         return False
+    # Linux-PAM PAM_RHOST. Local helper has no peer unless we set it.
+    rhost_b = rhost.encode("utf-8") if rhost else b""
+    if rhost_b:
+        pam_set_item(handle, 4, rhost_b)
     status = pam_authenticate(handle, 0)
     if status == PAM_SUCCESS:
         status = pam_acct_mgmt(handle, 0)
     pam_end(handle, status)
-    # Prevent premature GC of the callback while PAM still holds it.
+    # Prevent premature GC of the callback and rhost while PAM still holds them.
     _ = conversation
+    _ = rhost_b
     return status == PAM_SUCCESS
 
 
-def authenticate(username: str, password: str) -> bool:
+def authenticate(username: str, password: str, rhost: str = "") -> bool:
     if not username or password is None:
         return False
-    try:
-        import pam  # type: ignore
+    # python-pam does not set rhost, so journal lines would stay blank.
+    if not rhost:
+        try:
+            import pam  # type: ignore
 
-        return bool(pam.pam().authenticate(username, password))
-    except Exception:
-        pass
+            return bool(pam.pam().authenticate(username, password))
+        except Exception:
+            pass
     for service in ("login", "system-auth", "su"):
         try:
-            if _pam_authenticate(username, password, service):
+            if _pam_authenticate(username, password, service, rhost):
                 return True
         except Exception:
             continue
@@ -131,16 +141,17 @@ def authenticate(username: str, password: str) -> bool:
 
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
-    if len(args) != 1:
-        print("usage: pam_check <username>", file=sys.stderr)
+    if len(args) not in (1, 2):
+        print("usage: pam_check <username> [rhost]", file=sys.stderr)
         return 2
     username = args[0]
+    rhost = args[1] if len(args) == 2 else ""
     password = sys.stdin.read()
     if password.endswith("\n"):
         password = password[:-1]
     if password.endswith("\r"):
         password = password[:-1]
-    return 0 if authenticate(username, password) else 1
+    return 0 if authenticate(username, password, rhost) else 1
 
 
 if __name__ == "__main__":

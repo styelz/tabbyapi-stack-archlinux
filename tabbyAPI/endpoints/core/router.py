@@ -1054,6 +1054,7 @@ async def generated_image_thumb(name: str):
 @router.api_route("/v1/images/{name}", methods=["GET", "HEAD"])
 async def generated_image(
     name: str,
+    request: Request,
     x_api_key: str = Header(None),
     authorization: str = Header(None),
 ):
@@ -1073,7 +1074,7 @@ async def generated_image(
     if not path:
         raise HTTPException(404, "Image not found.")
     if not is_public_generated_png(name):
-        await check_api_key(x_api_key=x_api_key, authorization=authorization)
+        await check_api_key(request, x_api_key=x_api_key, authorization=authorization)
     return FileResponse(
         path,
         media_type=media_type_for_name(name),

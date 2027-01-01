@@ -259,19 +259,19 @@ def _yaml_permission(test_key: str) -> Optional[str]:
     return None
 
 
-def _login_permission(test_key: str) -> Optional[str]:
+def _login_permission(test_key: str, rhost: str = "") -> Optional[str]:
     from ui.auth import authenticate_user, stack_username
     from ui.users import match_password
 
     if match_password(test_key):
         return "api"
     admin = stack_username()
-    if admin and authenticate_user(admin, test_key):
+    if admin and authenticate_user(admin, test_key, rhost=rhost):
         return "admin"
     return None
 
 
-def permission_for_token(test_key: str) -> Optional[str]:
+def permission_for_token(test_key: str, rhost: str = "") -> Optional[str]:
     """Return 'admin', 'api', or None for a presented API/admin token."""
     if not test_key:
         return None
@@ -290,11 +290,32 @@ def permission_for_token(test_key: str) -> Optional[str]:
             perm, expires, cached_stamp = hit
             if now < expires and cached_stamp == stamp:
                 return perm
-    perm = _login_permission(test_key)
+    perm = _login_permission(test_key, rhost)
     ttl = _password_cache_ttl(perm)
     with _password_cache_lock:
         _password_cache[digest] = (perm, now + ttl, stamp)
     return perm
+
+
+def _request_rhost(request: Optional[Request]) -> str:
+    if request is None:
+        return ""
+    try:
+        from ui.auth import client_ip
+
+        return client_ip(request)
+    except Exception:
+        peer = request.client.host if request.client else ""
+        return peer or ""
+
+
+def _log_api_auth_failure(request: Optional[Request], reason: str) -> None:
+    try:
+        from ui.auth import log_auth_event
+
+        log_auth_event("API auth", "failed", request, reason=reason)
+    except Exception:
+        logger.warning(f"API auth failed reason={reason}")
 
 
 def get_key_permission(request: Request):
@@ -317,13 +338,17 @@ def get_key_permission(request: Request):
     if test_key is None:
         raise ValueError("The provided authentication key is missing.")
 
-    perm = permission_for_token(test_key)
+    perm = permission_for_token(test_key, _request_rhost(request))
     if perm:
         return perm
     raise ValueError("The provided authentication key is invalid.")
 
 
-async def check_api_key(x_api_key: str = Header(None), authorization: str = Header(None)):
+async def check_api_key(
+    request: Request = None,
+    x_api_key: str = Header(None),
+    authorization: str = Header(None),
+):
     """Check if the API key is valid."""
 
     # Allow request if auth is disabled
@@ -332,14 +357,20 @@ async def check_api_key(x_api_key: str = Header(None), authorization: str = Head
 
     token = _presented_token(x_api_key, authorization)
     if not token:
+        _log_api_auth_failure(request, "missing-key")
         raise HTTPException(401, "Please provide an API key")
-    perm = await asyncio.to_thread(permission_for_token, token)
+    perm = await asyncio.to_thread(permission_for_token, token, _request_rhost(request))
     if perm not in ("admin", "api"):
+        _log_api_auth_failure(request, "invalid-key")
         raise HTTPException(401, "Invalid API key")
     return x_api_key if isinstance(x_api_key, str) else authorization
 
 
-async def check_admin_key(x_admin_key: str = Header(None), authorization: str = Header(None)):
+async def check_admin_key(
+    request: Request = None,
+    x_admin_key: str = Header(None),
+    authorization: str = Header(None),
+):
     """Check if the admin key is valid."""
 
     # Allow request if auth is disabled
@@ -348,8 +379,10 @@ async def check_admin_key(x_admin_key: str = Header(None), authorization: str = 
 
     token = _presented_token(x_admin_key, authorization)
     if not token:
+        _log_api_auth_failure(request, "missing-admin-key")
         raise HTTPException(401, "Please provide an admin key")
-    perm = await asyncio.to_thread(permission_for_token, token)
+    perm = await asyncio.to_thread(permission_for_token, token, _request_rhost(request))
     if perm != "admin":
+        _log_api_auth_failure(request, "invalid-admin-key")
         raise HTTPException(401, "Invalid admin key")
     return x_admin_key if isinstance(x_admin_key, str) else authorization

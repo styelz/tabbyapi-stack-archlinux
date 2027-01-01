@@ -20,6 +20,7 @@ from typing import Optional
 from urllib.parse import urlparse
 
 from fastapi import Cookie, HTTPException, Request, Response
+from loguru import logger
 
 COOKIE_NAME = "tabby_ui"
 SESSION_TTL_S = 24 * 60 * 60
@@ -121,11 +122,15 @@ def _pam_helper_env() -> dict[str, str]:
     return env
 
 
-def _pam_authenticate(username: str, password: str) -> bool:
+def _pam_authenticate(username: str, password: str, rhost: str = "") -> bool:
     """Ask a throwaway helper process. Crash there must not kill TabbyAPI."""
+    cmd = [sys.executable, "-m", "ui.pam_check", username]
+    host = _pam_rhost(rhost)
+    if host:
+        cmd.append(host)
     try:
         proc = subprocess.run(
-            [sys.executable, "-m", "ui.pam_check", username],
+            cmd,
             input=password.encode("utf-8"),
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -144,14 +149,14 @@ def is_admin_username(username: str) -> bool:
     return bool(expected) and username == expected
 
 
-def authenticate_user(username: str, password: str) -> bool:
+def authenticate_user(username: str, password: str, rhost: str = "") -> bool:
     if not username or not password:
         return False
     expected = stack_username()
     if expected and username == expected:
         if _AUTHENTICATE is not None:
             return bool(_AUTHENTICATE(username, password))
-        return _pam_authenticate(username, password)
+        return _pam_authenticate(username, password, rhost)
     from ui.users import verify_extra_user
 
     return verify_extra_user(username, password)
@@ -255,6 +260,88 @@ def client_ip(request: Request) -> str:
     if peer in ("127.0.0.1", "::1", "localhost") and forwarded:
         return forwarded
     return peer or forwarded or "unknown"
+
+
+def _clip_log(value: str, limit: int = 160) -> str:
+    text = " ".join(str(value or "").split())
+    if len(text) > limit:
+        return text[: max(0, limit - 3)] + "..."
+    return text
+
+
+def _pam_rhost(value: str) -> str:
+    """Keep PAM rhost to a single token so journal lines stay parseable."""
+    text = _clip_log(value, 80)
+    if not text or text == "unknown":
+        return ""
+    if any(ch in text for ch in " \t\r\n"):
+        return ""
+    return text
+
+
+def request_source(request: Request | None) -> dict[str, str]:
+    if request is None:
+        return {
+            "ip": "unknown",
+            "peer": "",
+            "forwarded": "",
+            "origin": "",
+            "host": "",
+            "path": "",
+            "ua": "",
+        }
+    headers = request.headers
+    peer = request.client.host if request.client else ""
+    forwarded = (headers.get("x-forwarded-for") or "").split(",")[0].strip()
+    path = ""
+    try:
+        path = str(request.url.path or "")
+    except Exception:
+        path = ""
+    return {
+        "ip": client_ip(request),
+        "peer": peer,
+        "forwarded": forwarded,
+        "origin": str(headers.get("origin") or "").strip(),
+        "host": str(headers.get("host") or "").split(",")[0].strip(),
+        "path": path,
+        "ua": str(headers.get("user-agent") or "").strip(),
+    }
+
+
+def log_auth_event(
+    kind: str,
+    outcome: str,
+    request: Request | None = None,
+    *,
+    user: str = "",
+    reason: str = "",
+) -> None:
+    """Write a Logs-visible auth line. Uvicorn UI access lines are hidden."""
+    src = request_source(request)
+    parts = [
+        f"{kind} {outcome}",
+        f"user={_clip_log(user, 64) or '-'}",
+        f"ip={_clip_log(src['ip'], 80) or 'unknown'}",
+        f"peer={_clip_log(src['peer'], 80) or '-'}",
+    ]
+    if src["forwarded"]:
+        parts.append(f"forwarded={_clip_log(src['forwarded'], 80)}")
+    if src["path"]:
+        parts.append(f"path={_clip_log(src['path'], 120)}")
+    if src["origin"]:
+        parts.append(f"origin={_clip_log(src['origin'], 120)}")
+    if src["host"]:
+        parts.append(f"host={_clip_log(src['host'], 120)}")
+    if src["ua"]:
+        parts.append(f"ua={_clip_log(src['ua'], 120)}")
+    if reason:
+        parts.append(f"reason={_clip_log(reason, 64)}")
+    message = " ".join(parts)
+    if outcome == "ok":
+        logger.info(message)
+    else:
+        logger.warning(message)
 
 
 def set_session_cookie(response: Response, token: str, request: Request | None = None) -> None:

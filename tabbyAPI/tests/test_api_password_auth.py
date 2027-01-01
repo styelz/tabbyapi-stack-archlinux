@@ -68,6 +68,7 @@ class ApiPasswordAuthTests(unittest.TestCase):
                 pam.assert_not_called()
                 self.assertIsNone(api_auth.permission_for_token("wrongpass"))
                 pam.assert_called()
+                self.assertEqual(pam.call_args.args[2], "")
 
     def test_linux_password_is_admin_key(self):
         auth.set_authenticator(lambda user, password: user == "tabby" and password == "pbp")
@@ -81,11 +82,19 @@ class ApiPasswordAuthTests(unittest.TestCase):
             self.assertEqual(api_auth.permission_for_token("secret123"), "api")
 
         async def _check():
-            with self.assertRaises(HTTPException) as raised:
-                await api_auth.check_admin_key(authorization="Bearer secret123")
-            self.assertEqual(raised.exception.status_code, 401)
+            req = mock.Mock()
+            req.client = mock.Mock(host="203.0.113.20")
+            req.headers = {"user-agent": "curl/8.0", "host": "gpu.example"}
+            req.url = mock.Mock(path="/v1/model/load")
+            with mock.patch("ui.auth.log_auth_event") as logged:
+                with self.assertRaises(HTTPException) as raised:
+                    await api_auth.check_admin_key(req, authorization="Bearer secret123")
+                self.assertEqual(raised.exception.status_code, 401)
+                logged.assert_called()
+                self.assertEqual(logged.call_args.args[0], "API auth")
+                self.assertEqual(logged.call_args.args[2], req)
             self.assertEqual(
-                await api_auth.check_api_key(authorization="Bearer secret123"),
+                await api_auth.check_api_key(req, authorization="Bearer secret123"),
                 "Bearer secret123",
             )
 
