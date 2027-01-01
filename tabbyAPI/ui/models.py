@@ -75,6 +75,8 @@ FORMAT_NEEDLES = {
     "exl2": ("exl2", "exllamav2"),
     "gguf": ("gguf",),
 }
+COMFY_KINDS = frozenset({"image", "audio", "video"})
+COMFY_REQUIRED_REASON = "Required for image generation on this stack"
 ALL_EXL_NEEDLES = FORMAT_NEEDLES["exl3"] + FORMAT_NEEDLES["exl2"]
 
 _JOB_LOCK = threading.Lock()
@@ -1142,7 +1144,58 @@ def _inspect_modelscope(
     }
 
 
-def catalog_pick_rows(paths: ModelPaths | None = None) -> list[dict]:
+def _detect_vram_mib() -> int:
+    try:
+        from common.switch_times import detect_gpu
+
+        return int((detect_gpu() or {}).get("vram_mib") or 0)
+    except Exception:
+        return 0
+
+
+def baseline_image_pick_id(rows: list[dict], vram_mib: int) -> str:
+    """Qwen-Image on cards that can run it; Flux on smaller GPUs."""
+    by_id = {str(row.get("id") or ""): row for row in rows}
+    qwen = by_id.get("qwen-image") or {}
+    need = int(qwen.get("min_vram_mib") or 0)
+    if vram_mib > 0 and need > vram_mib and "flux" in by_id:
+        return "flux"
+    if "qwen-image" in by_id:
+        return "qwen-image"
+    return "flux" if "flux" in by_id else ""
+
+
+def annotate_comfy_required(rows: list[dict], vram_mib: int) -> list[dict]:
+    """Lock the image pack this stack needs; leave optional Comfy packs deletable."""
+    baseline = baseline_image_pick_id(rows, vram_mib)
+    present = {
+        str(row.get("id") or "")
+        for row in rows
+        if row.get("kind") == "image" and (row.get("installed") or row.get("partial"))
+    }
+    required_id = ""
+    if baseline and baseline in present:
+        required_id = baseline
+    elif len(present) == 1:
+        required_id = next(iter(present))
+    for row in rows:
+        kind = str(row.get("kind") or "")
+        if kind not in COMFY_KINDS:
+            row["required"] = False
+            row["deletable"] = True
+            row["required_reason"] = ""
+            continue
+        required = bool(required_id) and str(row.get("id") or "") == required_id
+        row["required"] = required
+        row["deletable"] = not required
+        row["required_reason"] = COMFY_REQUIRED_REASON if required else ""
+    return rows
+
+
+def catalog_pick_rows(
+    paths: ModelPaths | None = None,
+    vram_mib: int | None = None,
+) -> list[dict]:
     p = paths or default_paths()
     fm = fetch_models_mod()
     catalog = load_catalog(p.catalog_path)
@@ -1193,7 +1246,8 @@ def catalog_pick_rows(paths: ModelPaths | None = None) -> list[dict]:
                 "items": items,
             }
         )
-    return rows
+    resolved_vram = _detect_vram_mib() if vram_mib is None else int(vram_mib)
+    return annotate_comfy_required(rows, resolved_vram)
 
 
 def _profile_map(profiles_dir: Path, models_dir: Path | None = None) -> dict[str, dict]:
@@ -1326,6 +1380,9 @@ def library_comfy(paths: ModelPaths | None = None, kind: str = "image") -> list[
                 "installed": pick["installed"],
                 "partial": pick["partial"],
                 "items": pick["items"],
+                "required": bool(pick.get("required")),
+                "deletable": pick.get("deletable") is not False,
+                "required_reason": pick.get("required_reason") or "",
             }
         )
     return rows
@@ -2679,6 +2736,12 @@ def delete_model(
     pick = rows.get(ident)
     if not pick or pick["kind"] not in ("image", "audio", "video"):
         raise ModelsError(f"Unknown {kind} pick {ident!r}")
+    if pick.get("required") or pick.get("deletable") is False:
+        raise ModelsError(
+            str(pick.get("required_reason") or "")
+            or f"{pick.get('label') or ident} is required by the Tabby stack",
+            409,
+        )
     deleted = []
     for item in pick.get("items") or []:
         dest = Path(item["dest"])

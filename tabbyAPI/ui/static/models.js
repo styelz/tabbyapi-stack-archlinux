@@ -282,6 +282,9 @@ function mountModels(root) {
         min_vram_mib: pick.min_vram_mib,
         installed,
         partial: Boolean(pick.partial && !pick.installed),
+        required: Boolean(pick.required),
+        deletable: pick.deletable !== false,
+        required_reason: pick.required_reason || "",
       });
     });
 
@@ -292,6 +295,9 @@ function mountModels(root) {
         installed: llm.installed !== false && !llm.partial,
         partial: Boolean(llm.partial),
         catalog_id: null,
+        required: false,
+        deletable: true,
+        required_reason: "",
       }));
     });
 
@@ -410,6 +416,7 @@ function mountModels(root) {
         if (row.loaded) badges.push('<span class="models-badge is-on">Loaded</span>');
         else if (row.installed) badges.push('<span class="models-badge is-on">Installed</span>');
         if (row.partial) badges.push('<span class="models-badge is-warn">Incomplete</span>');
+        if (row.required) badges.push('<span class="models-badge">Required</span>');
         if (row.missing_shards && row.missing_shards.length) {
           badges.push(`<span class="muted">missing ${TabbyUI.escapeHtml(row.missing_shards.join(", "))}</span>`);
         }
@@ -434,8 +441,16 @@ function mountModels(root) {
           ? `<button type="button" class="btn primary" data-catalog="${catalogId}">Download</button>`
           : "";
         const primary = download || load;
+        const locked = Boolean(row.required) || row.deletable === false;
+        const lockTitle = TabbyUI.escapeHtml(row.required_reason || "Required by the Tabby stack");
         const del = row.installed || row.partial
-          ? `<button type="button" class="btn danger" data-del="${id}"${row.loaded ? ' disabled title="Unload this model before deleting it"' : ""}>Delete</button>`
+          ? `<button type="button" class="btn danger" data-del="${id}"${
+              row.loaded
+                ? ' disabled title="Unload this model before deleting it"'
+                : locked
+                  ? ` disabled title="${lockTitle}"`
+                  : ""
+            }>Delete</button>`
           : "";
         const dests = destFolderHint(row);
         const destLine = dests
@@ -456,11 +471,25 @@ function mountModels(root) {
     };
     const groupHeader = (label) =>
       `<div class="models-group"><span class="models-group-label">${label}</span></div>`;
-    const installed = rows.filter((row) => row.installed || row.partial);
-    const available = rows.filter((row) => !row.installed && !row.partial);
+    const comfyKind = (row) => row.kind === "image" || row.kind === "audio" || row.kind === "video";
+    const comfyOrder = ["flux", "qwen-image", "stable-audio", "wan"];
+    const stackRows = rows.filter((row) => !comfyKind(row));
+    const comfyRows = rows.filter(comfyKind).sort((a, b) => {
+      const aReady = a.installed || a.partial ? 0 : 1;
+      const bReady = b.installed || b.partial ? 0 : 1;
+      if (aReady !== bReady) return aReady - bReady;
+      const aIdx = comfyOrder.indexOf(a.catalog_id || a.id);
+      const bIdx = comfyOrder.indexOf(b.catalog_id || b.id);
+      return (aIdx < 0 ? 99 : aIdx) - (bIdx < 0 ? 99 : bIdx);
+    });
+    const installed = stackRows.filter((row) => row.installed || row.partial);
+    const available = stackRows.filter((row) => !row.installed && !row.partial);
     const chunks = [];
     if (installed.length) {
       chunks.push(groupHeader("Installed"), ...installed.map(rowHtml));
+    }
+    if (comfyRows.length) {
+      chunks.push(groupHeader("ComfyUI"), ...comfyRows.map(rowHtml));
     }
     if (available.length) {
       chunks.push(groupHeader("Available to download"), ...available.map(rowHtml));
@@ -931,6 +960,7 @@ function mountModels(root) {
         return;
       }
       if (del) {
+        if (del.disabled) return;
         const id = del.getAttribute("data-del");
         const row = del.closest(".models-row");
         const kind = (row && row.getAttribute("data-kind")) || "llm";

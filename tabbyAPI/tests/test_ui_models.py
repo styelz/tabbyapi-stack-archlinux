@@ -292,8 +292,8 @@ class LibraryAndDeleteTests(unittest.TestCase):
             self.assertEqual(audio["kind"], "audio")
             wan = next(row for row in data["catalog"] if row["id"] == "wan")
             self.assertEqual(wan["kind"], "video")
-            self.assertTrue(any(row["id"] == "stable-audio" for row in data["audio"]))
-            self.assertTrue(any(row["id"] == "wan" for row in data["video"]))
+            self.assertFalse(any(row["id"] == "stable-audio" for row in data["audio"]))
+            self.assertFalse(any(row["id"] == "wan" for row in data["video"]))
             self.assertIn("free_bytes", data["disk"])
             self.assertIsNone(data["llms"][0]["max_seq_len"])
 
@@ -781,16 +781,94 @@ class LibraryAndDeleteTests(unittest.TestCase):
             )
             self.assertTrue(shipped.is_file())
 
-    def test_delete_image_unlinks_catalog_file(self):
+    def _install_comfy_pick(self, paths: ModelPaths, pick_id: str) -> list[Path]:
+        catalog = json.loads(paths.catalog_path.read_text(encoding="utf-8"))
+        pick = next(row for row in catalog["picks"] if row["id"] == pick_id)
+        fm = ui_models.fetch_models_mod()
+        written = []
+        for item_id in pick["items"]:
+            item = catalog["items"][item_id]
+            dest = fm.dest_path(item, paths.root, paths.comfy_dir)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(b"weights")
+            written.append(dest)
+        return written
+
+    def test_delete_image_unlinks_optional_catalog_file(self):
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)
             paths = _paths(root)
-            dest = paths.comfy_dir / "models" / "checkpoints" / "flux1-schnell-fp8.safetensors"
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(b"flux")
-            result = delete_model({"kind": "image", "id": "flux"}, paths=paths, loaded="")
+            flux_files = self._install_comfy_pick(paths, "flux")
+            self._install_comfy_pick(paths, "qwen-image")
+            with mock.patch.object(ui_models, "_detect_vram_mib", return_value=12288):
+                result = delete_model({"kind": "image", "id": "flux"}, paths=paths, loaded="")
             self.assertTrue(result["ok"])
-            self.assertFalse(dest.exists())
+            self.assertFalse(flux_files[0].exists())
+
+    def test_required_comfy_image_cannot_be_deleted(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            paths = _paths(root)
+            qwen_files = self._install_comfy_pick(paths, "qwen-image")
+            flux_files = self._install_comfy_pick(paths, "flux")
+            with mock.patch.object(ui_models, "_detect_vram_mib", return_value=12288):
+                data = library_state(paths, loaded="")
+                qwen = next(row for row in data["catalog"] if row["id"] == "qwen-image")
+                flux = next(row for row in data["catalog"] if row["id"] == "flux")
+                self.assertTrue(qwen["required"])
+                self.assertFalse(qwen["deletable"])
+                self.assertFalse(flux["required"])
+                self.assertTrue(flux["deletable"])
+                with self.assertRaises(ModelsError) as caught:
+                    delete_model({"kind": "image", "id": "qwen-image"}, paths=paths, loaded="")
+            self.assertEqual(caught.exception.status, 409)
+            self.assertTrue(all(path.exists() for path in qwen_files))
+            self.assertTrue(flux_files[0].exists())
+
+    def test_last_comfy_image_cannot_be_deleted(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            paths = _paths(root)
+            flux_files = self._install_comfy_pick(paths, "flux")
+            with mock.patch.object(ui_models, "_detect_vram_mib", return_value=12288):
+                flux = next(
+                    row for row in library_state(paths, loaded="")["catalog"] if row["id"] == "flux"
+                )
+                self.assertTrue(flux["required"])
+                with self.assertRaises(ModelsError) as caught:
+                    delete_model({"kind": "image", "id": "flux"}, paths=paths, loaded="")
+            self.assertEqual(caught.exception.status, 409)
+            self.assertTrue(flux_files[0].exists())
+
+    def test_optional_audio_pack_can_be_deleted(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            paths = _paths(root)
+            self._install_comfy_pick(paths, "qwen-image")
+            audio_files = self._install_comfy_pick(paths, "stable-audio")
+            with mock.patch.object(ui_models, "_detect_vram_mib", return_value=12288):
+                audio = next(
+                    row
+                    for row in library_state(paths, loaded="")["catalog"]
+                    if row["id"] == "stable-audio"
+                )
+                self.assertFalse(audio["required"])
+                result = delete_model(
+                    {"kind": "audio", "id": "stable-audio"}, paths=paths, loaded=""
+                )
+            self.assertTrue(result["ok"])
+            self.assertFalse(any(path.exists() for path in audio_files))
+
+    def test_small_gpu_requires_flux(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            paths = _paths(root)
+            self._install_comfy_pick(paths, "flux")
+            self._install_comfy_pick(paths, "qwen-image")
+            with mock.patch.object(ui_models, "_detect_vram_mib", return_value=8192):
+                rows = {row["id"]: row for row in ui_models.catalog_pick_rows(paths)}
+            self.assertTrue(rows["flux"]["required"])
+            self.assertFalse(rows["qwen-image"]["required"])
 
     def test_profile_slug_collision_increments(self):
         self.assertEqual(profile_slug("Qwen3.5-9B-exl3-4.00bpw"), "qwen3-5-9b-exl3-4-00bpw")
@@ -1285,6 +1363,8 @@ class ModelsJsTests(unittest.TestCase):
         self.assertIn('class="models-lib"', text)
         self.assertIn("models-row", text)
         self.assertIn("Unload this model before deleting it", text)
+        self.assertIn('groupHeader("ComfyUI")', text)
+        self.assertIn("Required", text)
         self.assertNotIn('<table class="models-table data-table">', text)
 
 

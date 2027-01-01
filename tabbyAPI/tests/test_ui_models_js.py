@@ -73,3 +73,13 @@ class ModelsJobBannerTests(unittest.TestCase):
         self.assertIn("done * 100", paint)
         self.assertIn('jobCancel.textContent = busy ? "Cancel" : "Dismiss"', paint)
         self.assertIn("setInterval(pollJob, 1000)", self.src)
+
+    def test_comfy_models_have_their_own_group(self):
+        paint = self.src.split("function paintLibrary(data)")[1].split("function paintResults")[0]
+        self.assertIn('groupHeader("ComfyUI")', paint)
+        self.assertIn('groupHeader("Installed")', paint)
+        self.assertIn('groupHeader("Available to download")', paint)
+        self.assertIn("comfyKind", paint)
+        self.assertIn("Required", self.src)
+        self.assertIn("row.required", self.src)
+        self.assertIn("if (del.disabled) return;", self.src)
