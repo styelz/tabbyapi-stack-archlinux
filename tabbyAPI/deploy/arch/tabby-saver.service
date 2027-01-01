@@ -44,6 +44,10 @@ WorkingDirectory=__TABBY_DIR__/deploy/arch
 ExecStart=/usr/bin/python -u __TABBY_DIR__/deploy/arch/tabby-saver.py
 Restart=on-failure
 RestartSec=10
+# PAMName=login moves the process into a user session scope, so the default
+# control-group stop never SIGTERMs it. Mixed still signals MainPID.
+KillMode=mixed
+TimeoutStopSec=15
 
 [Install]
 WantedBy=multi-user.target

@@ -32,6 +32,10 @@ function mountSettings(root) {
   const hintEl = root.querySelector("#settings-hint");
   let payload = null;
   let selectedSec = "";
+  let busy = false;
+  const saveBtn = root.querySelector("#settings-save");
+  const reloadBtn = root.querySelector("#settings-reload");
+  const restartBtn = root.querySelector("#settings-restart");
 
   function showError(message) {
     err.hidden = !message;
@@ -43,6 +47,14 @@ function mountSettings(root) {
     ok.hidden = !message;
     ok.textContent = message || "";
     if (message) err.hidden = true;
+  }
+
+  function setBusy(on, label) {
+    busy = Boolean(on);
+    saveBtn.disabled = busy;
+    reloadBtn.disabled = busy;
+    restartBtn.disabled = busy;
+    if (busy && label) showOk(label);
   }
 
   function fieldId(section, name) {
@@ -335,23 +347,35 @@ function mountSettings(root) {
     return { tabby, system, screensaver, updates, gpu };
   }
 
-  async function load() {
+  async function load(label) {
+    if (busy) return;
+    setBusy(true, label || "Reloading…");
     showError("");
-    const data = await TabbyUI.api("settings");
-    paint(data);
+    try {
+      const data = await TabbyUI.api("settings");
+      paint(data);
+      showOk("");
+    } finally {
+      setBusy(false);
+    }
   }
 
   async function save() {
+    if (busy) return;
+    setBusy(true, "Saving…");
     showError("");
-    showOk("");
-    const bodyPayload = collect();
-    const data = await TabbyUI.api("settings", { method: "PUT", body: bodyPayload });
-    paint(data);
-    if (data.reload_warning) {
-      showError(data.reload_warning);
-      return;
+    try {
+      const bodyPayload = collect();
+      const data = await TabbyUI.api("settings", { method: "PUT", body: bodyPayload });
+      paint(data);
+      if (data.reload_warning) {
+        showError(data.reload_warning);
+        return;
+      }
+      showOk("Saved. Restart the API if network, model, or system values changed.");
+    } finally {
+      setBusy(false);
     }
-    showOk("Saved. Restart the API if network, model, or system values changed.");
   }
 
   async function restartApi() {
@@ -386,20 +410,20 @@ function mountSettings(root) {
     showSection(btn.dataset.sec);
   });
 
-  root.querySelector("#settings-save").addEventListener("click", () => {
+  saveBtn.addEventListener("click", () => {
     save().catch((exc) => showError(exc.message || "Could not save."));
   });
-  root.querySelector("#settings-reload").addEventListener("click", () => {
+  reloadBtn.addEventListener("click", () => {
     load().catch((exc) => showError(exc.message || "Could not load."));
   });
-  root.querySelector("#settings-restart").addEventListener("click", () => {
+  restartBtn.addEventListener("click", () => {
     restartApi().catch((exc) => showError(exc.message || "Restart failed."));
   });
 
-  load().catch((exc) => showError(exc.message || "Could not load settings."));
+  load("Loading…").catch((exc) => showError(exc.message || "Could not load settings."));
   return {
     resume() {
-      load().catch(() => {});
+      if (!busy) load().catch(() => {});
     },
     destroy() {},
   };

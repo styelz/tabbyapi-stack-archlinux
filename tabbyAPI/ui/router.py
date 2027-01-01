@@ -40,6 +40,7 @@ from ui.auth import (
     csrf_origin_ok,
     destroy_session,
     destroy_sessions_for_user,
+    log_auth_event,
     login_allowed,
     record_login_attempt,
     is_admin_username,
@@ -200,6 +201,7 @@ async def ui_asset(name: str):
 async def ui_login(request: Request):
     ip = client_ip(request)
     if not login_allowed(ip):
+        log_auth_event("UI login", "blocked", request, reason="rate-limit")
         raise HTTPException(429, "Too many login attempts. Wait a minute and try again.")
     try:
         body = await request.json()
@@ -208,9 +210,11 @@ async def ui_login(request: Request):
     username = str(body.get("username") or "").strip()
     password = str(body.get("password") or "")
     if not csrf_origin_ok(request):
+        log_auth_event("UI login", "rejected", request, user=username, reason="origin")
         raise HTTPException(403, "Invalid origin")
-    if not authenticate_user(username, password):
+    if not authenticate_user(username, password, rhost=ip):
         record_login_attempt(ip)
+        log_auth_event("UI login", "failed", request, user=username, reason="bad-password")
         raise HTTPException(401, "Invalid username or password.")
     try:
         from ui.users import record_login
@@ -218,6 +222,7 @@ async def ui_login(request: Request):
         record_login(username)
     except Exception:
         pass
+    log_auth_event("UI login", "ok", request, user=username)
     token = create_session(username)
     response = Response(
         content=json.dumps({"ok": True, "username": username, "redirect": "./"}),
@@ -587,7 +592,7 @@ async def ui_chat(request: Request, _user: str = Depends(require_ui_user)):
 async def ui_settings_get(_admin: str = Depends(require_ui_admin)):
     from ui.settings import load_settings
 
-    return load_settings()
+    return await asyncio.to_thread(load_settings)
 
 
 @router.put("/settings", include_in_schema=False)
@@ -601,7 +606,7 @@ async def ui_settings_put(request: Request, _admin: str = Depends(require_ui_adm
     if not isinstance(body, dict):
         raise HTTPException(400, "JSON object required")
     try:
-        return save_settings(body)
+        return await asyncio.to_thread(save_settings, body)
     except SettingsError as exc:
         raise HTTPException(400, str(exc)) from exc
 

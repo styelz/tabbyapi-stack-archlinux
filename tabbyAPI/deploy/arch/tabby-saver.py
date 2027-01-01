@@ -23,6 +23,7 @@ import math
 import mmap
 import os
 import select
+import signal
 import socket
 import struct
 import subprocess
@@ -51,6 +52,25 @@ VT_WAITACTIVE = 0x5607
 FBIOGET_VSCREENINFO = 0x4600
 # linux/fb.h FBIO_WAITFORVSYNC _IOW('F', 0x20, __u32) — display engine, not CUDA.
 FBIO_WAITFORVSYNC = 0x40044620
+# systemd stop / Ctrl-C. Checked by the idle wait and the paint loop so a
+# SIGTERM still exits after pygame/SDL installs its own handler.
+_STOP = threading.Event()
+
+
+def request_stop(signum: int | None = None, frame: Any = None) -> None:
+    del signum, frame
+    _STOP.set()
+
+
+def stop_requested() -> bool:
+    return _STOP.is_set()
+
+
+def install_stop_signals() -> None:
+    signal.signal(signal.SIGTERM, request_stop)
+    signal.signal(signal.SIGINT, request_stop)
+
+
 # In-memory B,G,R,X — what nvidia-drm fbdev and most 32bpp consoles expose.
 XRGB_MASKS = (0x00FF0000, 0x0000FF00, 0x000000FF, 0)
 DRM_CLIENT_CAP_UNIVERSAL_PLANES = 2
@@ -4458,6 +4478,9 @@ def _init_display(windowed: bool, overlay: bool = False):
             "tabby-saver: pygame is missing. On Arch: sudo pacman -S --needed python-pygame python-numpy"
         ) from exc
     pygame.init()
+    # SDL replaces SIGTERM with a handler that only queues QUIT. Reinstall
+    # ours so a unit stop still exits while the field is hidden.
+    install_stop_signals()
     try:
         pygame.joystick.quit()
     except Exception:
@@ -4551,6 +4574,8 @@ def run_visible_field(
     paint_live: bool | None = None
     try:
         while True:
+            if stop_requested():
+                return "quit"
             now = time.monotonic()
             for event in pygame.event.get():
                 quiet = idle_hud_quiet(scene) if scene else False
@@ -4651,6 +4676,7 @@ def run_visible_field(
 
 
 def main(argv: list[str] | None = None) -> int:
+    install_stop_signals()
     args = parse_args(argv)
     url = saver_url(args.url)
     bus = StateBus()
@@ -4691,11 +4717,14 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
         while True:
+            if stop_requested():
+                return 0
             if show:
                 graphical = graphical_console_present()
                 overlay_env = x11_overlay_env() if graphical else None
                 if graphical and overlay_env is None:
-                    time.sleep(2.0)
+                    if _STOP.wait(2.0):
+                        return 0
                     continue
                 if overlay_env is not None:
                     prepare_overlay_sdl_env(
@@ -4735,7 +4764,8 @@ def main(argv: list[str] | None = None) -> int:
                         boot = False
                         show = False
                         continue
-                    time.sleep(2.0)
+                    if _STOP.wait(2.0):
+                        return 0
                     continue
                 if action == "quit":
                     return 0
@@ -4773,7 +4803,10 @@ def main(argv: list[str] | None = None) -> int:
                 ):
                     show = True
                     break
-                time.sleep(0.25)
+                if stop_requested():
+                    return 0
+                if _STOP.wait(0.25):
+                    return 0
     finally:
         bus.stop.set()
         if watch is not None:

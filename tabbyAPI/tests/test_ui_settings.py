@@ -92,6 +92,16 @@ class SettingsJsTests(unittest.TestCase):
         self.assertIn("section === \"updates\"", src)
         self.assertIn("function selectHtml", src)
         self.assertIn("contextLabel", src)
+        self.assertIn("Saving…", src)
+        self.assertIn("Reloading…", src)
+        self.assertIn("saveBtn.disabled = busy", src)
+        self.assertIn("reloadBtn.disabled = busy", src)
+
+    def test_settings_routes_do_not_block_the_event_loop(self):
+        src = Path(__file__).resolve().parents[1] / "ui" / "router.py"
+        text = src.read_text(encoding="utf-8")
+        self.assertIn("await asyncio.to_thread(load_settings)", text)
+        self.assertIn("await asyncio.to_thread(save_settings, body)", text)
 
 
 class ContextLenChoicesTests(unittest.TestCase):

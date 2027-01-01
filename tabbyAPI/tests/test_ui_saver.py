@@ -1604,6 +1604,9 @@ class SaverKioskSceneTests(unittest.TestCase):
         self.assertNotIn("getty@", text)
         self.assertIn("plymouth-quit.service", text)
         self.assertIn("systemd-user-sessions.service", text)
+        self.assertIn("KillMode=mixed", text)
+        self.assertIn("TimeoutStopSec=15", text)
+        self.assertIn("PAMName=login", text)
         hook = (
             Path(__file__).resolve().parents[1]
             / "deploy/arch/tabby-saver-x11-setup.sh"
@@ -1877,6 +1880,27 @@ class SaverKioskSceneTests(unittest.TestCase):
         self.assertIsNone(self.kiosk.is_dismiss_event(mouse, pygame, False))
         self.assertEqual(self.kiosk.is_dismiss_event(esc, pygame, True), "quit")
         self.assertIsNone(self.kiosk.is_dismiss_event(key, pygame, True))
+
+    def test_sigterm_sets_stop_flag_so_systemd_can_restart(self):
+        import signal
+
+        old_term = signal.getsignal(signal.SIGTERM)
+        old_int = signal.getsignal(signal.SIGINT)
+        self.kiosk._STOP.clear()
+        try:
+            self.kiosk.install_stop_signals()
+            self.assertFalse(self.kiosk.stop_requested())
+            self.kiosk.request_stop(signal.SIGTERM, None)
+            self.assertTrue(self.kiosk.stop_requested())
+        finally:
+            signal.signal(signal.SIGTERM, old_term)
+            signal.signal(signal.SIGINT, old_int)
+            self.kiosk._STOP.clear()
+        src = Path(__file__).resolve().parents[1] / "deploy/arch/tabby-saver.py"
+        text = src.read_text(encoding="utf-8")
+        self.assertIn("install_stop_signals()", text)
+        self.assertIn("if stop_requested():", text)
+        self.assertIn("_STOP.wait(0.25)", text)
 
     def test_field_input_peeks_mouse_only_when_idle_hud_hidden(self):
         pygame = SimpleNamespace(
