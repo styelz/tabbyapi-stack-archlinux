@@ -10,6 +10,7 @@ from images.jobs import (  # noqa: F401
     JOBS_PERSIST_NAME,
     RESTART_ABANDON_REASON,
     CODING_ABANDON_REASON,
+    CODING_IDLE_ABANDON_REASON,
     CANCEL_ABANDON_REASON,
     McpImageItem,
     McpImageJob,

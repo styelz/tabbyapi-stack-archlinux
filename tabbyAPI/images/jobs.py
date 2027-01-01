@@ -67,6 +67,9 @@ RESTART_ABANDON_REASON = "TabbyAPI restarted before this job finished."
 CODING_ABANDON_REASON = (
     "Left unused while another chat started writing."
 )
+CODING_IDLE_ABANDON_REASON = (
+    "Left unused after the coding turn went idle. Ask again if you still want that media."
+)
 CANCEL_ABANDON_REASON = "Cancelled."
 STALE_ABANDON_REASON = (
     "Left unused after the API restarted. Ask again if you still want that picture."
@@ -886,15 +889,45 @@ def _maybe_revive_restarted_job(job: McpImageJob) -> McpImageJob:
     return job
 
 
+def _generate_is_live() -> bool:
+    """True while a Chat Completions / console flight is still on the GPU."""
+    try:
+        from common.live_decode import snapshot as decode_snapshot
+
+        snap = decode_snapshot()
+        if snap.get("busy") or str(snap.get("stage") or "idle") in {"prefill", "decode"}:
+            return True
+    except Exception:
+        pass
+    try:
+        from ui.flight import iter_live_flights
+
+        if iter_live_flights():
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def _drop_dead_jobs() -> None:
     """A queued/running job with no worker is leftover from a crash or reboot.
 
     Requeue unfinished items. Startup resumes the worker; leaving the id as
     error dropped rasters Comfy had already finished.
+
+    Coding jobs wait for the editor to finish file writes. If that client
+    never comes back, drop the job once it is stale and nothing is generating.
     """
     live_id = _MCP_JOB_ID if _worker_is_alive() else None
     changed = False
+    generate_live = _generate_is_live()
     for job in _MCP_JOBS.values():
+        if job.status == "coding":
+            if generate_live or not job_is_stale(job):
+                continue
+            _mark_job_abandoned(job, CODING_IDLE_ABANDON_REASON)
+            changed = True
+            continue
         if job.status not in ("queued", "running"):
             continue
         if live_id and job.id == live_id:

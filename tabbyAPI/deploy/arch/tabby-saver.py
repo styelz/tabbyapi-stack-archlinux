@@ -3845,10 +3845,12 @@ def draw_hud(
     if clock:
         blit(clock, (hud_anchor_right(small, HUD_CLOCK_SLOT, w - pad), pad + 4 + small_h + gap), MUTED, use_small=True)
     extras: list[tuple[str, Any, Any]] = []
-    if dest:
+    show_prompt = active or stage == "image"
+    if dest and show_prompt:
         extras.append((dest, TEXT, info_font))
-    for line in _hud_wrap(info_font, what, max_left, 6):
-        extras.append((line, MUTED, info_font))
+    if show_prompt:
+        for line in _hud_wrap(info_font, what, max_left, 6):
+            extras.append((line, MUTED, info_font))
     if note:
         extras.extend(
             (line, MUTED, info_font)

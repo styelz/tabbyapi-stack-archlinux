@@ -2309,6 +2309,25 @@ class SaverKioskSceneTests(unittest.TestCase):
         self.assertIn("explain the occupancy queue", text)
         self.assertIn("Thinking", text)
 
+    def test_hud_hides_leftover_prompt_when_idle(self):
+        scene = self.kiosk.scene_from_state(
+            {
+                "gpu_mode": "llama",
+                "kind": "code",
+                "busy": False,
+                "profile": "qwen4-bart",
+                "stage": "idle",
+                "image_file": "clip.mp4",
+                "image_what": "a short cinematic clip of leftover irc",
+            },
+            True,
+        )
+        screen = _FakeScreen()
+        self.kiosk.draw_hud(screen, _FakeFont(), _FakeFont(), scene)
+        text = " ".join(str(item) for item in screen.blits)
+        self.assertNotIn("clip.mp4", text)
+        self.assertNotIn("leftover irc", text)
+
     def test_hud_wraps_long_task(self):
         class WideFont(_FakeFont):
             def size(self, text: str) -> tuple[int, int]:
@@ -2760,6 +2779,57 @@ class SaverComposeTests(unittest.TestCase):
         self.assertEqual(weather["image_of"], 3)
         self.assertEqual(weather["image_file"], "images/logo.png")
         self.assertEqual(weather["image_what"], "qwen-image: a cafe logo")
+
+    def test_idle_coding_job_hides_leftover_prompt(self):
+        item = SimpleNamespace(
+            prompt="a short cinematic clip of leftover irc",
+            output_path="videos/clip.mp4",
+        )
+        job = SimpleNamespace(
+            status="coding",
+            phase="writing_code",
+            count=1,
+            current_index=0,
+            items=[item],
+        )
+        weather = saver._compose_weather(
+            switching=False,
+            restarting=False,
+            queue={"busy": False, "kind": None},
+            decode={"tokens": 0, "stage": "idle"},
+            job=job,
+            flights=[],
+        )
+        self.assertEqual(weather["stage"], "idle")
+        self.assertIsNone(weather["kind"])
+        self.assertIsNone(weather["image_n"])
+        self.assertEqual(weather["image_file"], "")
+        self.assertEqual(weather["image_what"], "")
+
+    def test_live_coding_job_keeps_prompt(self):
+        item = SimpleNamespace(
+            prompt="a short cinematic clip of a harbor",
+            output_path="videos/clip.mp4",
+        )
+        job = SimpleNamespace(
+            status="coding",
+            phase="writing_code",
+            count=1,
+            current_index=0,
+            items=[item],
+        )
+        weather = saver._compose_weather(
+            switching=False,
+            restarting=False,
+            queue={"busy": True, "kind": "code"},
+            decode={"tokens": 8, "stage": "decode"},
+            job=job,
+            flights=[],
+        )
+        self.assertEqual(weather["stage"], "decode")
+        self.assertEqual(weather["kind"], "code")
+        self.assertEqual(weather["image_file"], "clip.mp4")
+        self.assertEqual(weather["image_what"], "a short cinematic clip of a harbor")
 
 
 class LiveDecodeTests(unittest.TestCase):

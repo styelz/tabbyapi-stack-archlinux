@@ -321,8 +321,6 @@ def _compose_weather(
     flights: list[Any],
 ) -> dict[str, Any]:
     image_n, image_of, image_phase, image_file, image_what = _image_progress(job)
-    if not image_what:
-        image_what = _safe_image_what(queue.get("prompt")) or _flight_prompt(flights)
     tokens = 0
     run_tokens = 0
     stage = "idle"
@@ -358,6 +356,19 @@ def _compose_weather(
                 run_tokens = flight_tokens
             elif busy and str(kind or "") in {"chat", "code"}:
                 stage = "prefill"
+
+    # A coding job can sit around after the editor disconnects. The kiosk
+    # should only keep that dest/prompt while the GPU or a live turn is busy.
+    live_caption = stage in {"prefill", "decode", "tool", "image"}
+    if image_phase in ("writing_code", "coding") and not live_caption:
+        image_n = None
+        image_of = None
+        image_file = ""
+        image_what = ""
+        if not queue.get("kind"):
+            kind = None
+    if not image_what and live_caption:
+        image_what = _safe_image_what(queue.get("prompt")) or _flight_prompt(flights)
 
     return {
         "tokens": tokens,

@@ -322,6 +322,130 @@ class ImageJobsTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(active_mcp_image_job())
                 await reset_mcp_image_jobs_for_tests()
 
+    async def test_stale_idle_coding_job_is_abandoned(self):
+        from common import live_decode
+        from endpoints.core.image_jobs import (
+            CODING_IDLE_ABANDON_REASON,
+            McpImageItem,
+            McpImageJob,
+            STALE_JOB_S,
+            active_mcp_image_job,
+            reset_mcp_image_jobs_for_tests,
+        )
+
+        live_decode.reset_for_tests()
+        with tempfile.TemporaryDirectory() as raw:
+            with mock.patch("common.gpu_mode.GENERATED_DIR", Path(raw)):
+                await reset_mcp_image_jobs_for_tests()
+                job = McpImageJob(
+                    id="job-coding-idle",
+                    items=[
+                        McpImageItem(
+                            prompt="a short cinematic clip of leftover irc",
+                            output_path="videos/clip.mp4",
+                            modality="video",
+                        )
+                    ],
+                    restore=True,
+                    api_base="https://gpu.example/v1",
+                    wait_text="",
+                    wait_s=0,
+                    status="coding",
+                    phase="writing_code",
+                    started_at=time.time() - STALE_JOB_S - 5,
+                )
+                from endpoints.core.image_jobs import _MCP_JOBS, _MCP_ORDER
+
+                _MCP_JOBS[job.id] = job
+                _MCP_ORDER.append(job.id)
+                self.assertIsNone(active_mcp_image_job())
+                self.assertEqual(job.status, "error")
+                self.assertEqual(job.error, CODING_IDLE_ABANDON_REASON)
+                await reset_mcp_image_jobs_for_tests()
+
+    async def test_fresh_coding_job_stays_while_waiting_for_writes(self):
+        from common import live_decode
+        from endpoints.core.image_jobs import (
+            McpImageItem,
+            McpImageJob,
+            active_mcp_image_job,
+            reset_mcp_image_jobs_for_tests,
+        )
+
+        live_decode.reset_for_tests()
+        with tempfile.TemporaryDirectory() as raw:
+            with mock.patch("common.gpu_mode.GENERATED_DIR", Path(raw)):
+                await reset_mcp_image_jobs_for_tests()
+                job = McpImageJob(
+                    id="job-coding-fresh",
+                    items=[
+                        McpImageItem(
+                            prompt="logo",
+                            output_path="images/logo.png",
+                        )
+                    ],
+                    restore=True,
+                    api_base="https://gpu.example/v1",
+                    wait_text="",
+                    wait_s=0,
+                    status="coding",
+                    phase="writing_code",
+                    started_at=time.time(),
+                )
+                from endpoints.core.image_jobs import _MCP_JOBS, _MCP_ORDER
+
+                _MCP_JOBS[job.id] = job
+                _MCP_ORDER.append(job.id)
+                active = active_mcp_image_job()
+                self.assertIsNotNone(active)
+                self.assertEqual(active.id, "job-coding-fresh")
+                self.assertEqual(job.status, "coding")
+                await reset_mcp_image_jobs_for_tests()
+
+    async def test_stale_coding_job_kept_while_generate_is_live(self):
+        from common import live_decode
+        from endpoints.core.image_jobs import (
+            McpImageItem,
+            McpImageJob,
+            STALE_JOB_S,
+            active_mcp_image_job,
+            reset_mcp_image_jobs_for_tests,
+        )
+
+        live_decode.reset_for_tests()
+        live_decode.note_prefill("live-coding")
+        try:
+            with tempfile.TemporaryDirectory() as raw:
+                with mock.patch("common.gpu_mode.GENERATED_DIR", Path(raw)):
+                    await reset_mcp_image_jobs_for_tests()
+                    job = McpImageJob(
+                        id="job-coding-live",
+                        items=[
+                            McpImageItem(
+                                prompt="logo",
+                                output_path="images/logo.png",
+                            )
+                        ],
+                        restore=True,
+                        api_base="https://gpu.example/v1",
+                        wait_text="",
+                        wait_s=0,
+                        status="coding",
+                        phase="writing_code",
+                        started_at=time.time() - STALE_JOB_S - 5,
+                    )
+                    from endpoints.core.image_jobs import _MCP_JOBS, _MCP_ORDER
+
+                    _MCP_JOBS[job.id] = job
+                    _MCP_ORDER.append(job.id)
+                    active = active_mcp_image_job()
+                    self.assertIsNotNone(active)
+                    self.assertEqual(active.id, "job-coding-live")
+                    self.assertEqual(job.status, "coding")
+                    await reset_mcp_image_jobs_for_tests()
+        finally:
+            live_decode.reset_for_tests()
+
     async def test_foreign_coding_job_is_abandoned_for_a_new_chat(self):
         from endpoints.core.image_jobs import (
             CODING_ABANDON_REASON,
