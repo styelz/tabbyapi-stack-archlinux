@@ -339,6 +339,15 @@ class ChatJsStopQueueSteerTests(unittest.TestCase):
         self.assertIn("chatMode(chat) === mode", self.src)
         self.assertIn("lastByMode", self.src)
 
+    def test_chat_width_centers_transcript_with_composer(self):
+        css = CHAT_CSS.read_text(encoding="utf-8")
+        self.assertIn('id="chat-width"', self.src)
+        self.assertIn("function setChatWide(next)", self.src)
+        self.assertIn("chatWide", self.src)
+        self.assertIn(".chat-shell.is-chat-focus .chat-stage-main > .chat-log-wrap", css)
+        self.assertIn("max-width: var(--chat-focus-max);", css)
+        self.assertIn(".chat-shell.is-chat-focus.is-chat-wide .chat-compose-body", css)
+
     def test_sidebar_row_actions_overlay_the_cell(self):
         css = CHAT_CSS.read_text(encoding="utf-8")
         self.assertIn(".chat-nav-tools {", css)

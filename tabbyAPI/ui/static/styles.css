@@ -1911,6 +1911,7 @@ button.chip {
   background: var(--bg);
   flex: 0 0 auto;
 }
+.chat-mode[hidden] { display: none; }
 .chat-safe-mode-badge {
   display: inline-flex;
   align-items: center;
@@ -2642,10 +2643,23 @@ button.chip {
 .chat-shell.is-chat-focus .chat-stage-main {
   justify-content: center;
 }
+/* flex: 1 1 0 on the log would ignore width and stretch the transcript
+   across the pane while the composer stays a centered column. */
 .chat-shell.is-chat-focus .chat-stage-main > .chat-log-wrap,
 .chat-shell.is-chat-focus .chat-compose-body {
+  flex: 1 1 auto;
   width: min(100%, var(--chat-focus-max));
+  max-width: var(--chat-focus-max);
   margin-inline: auto;
+}
+.chat-shell.is-chat-focus.is-chat-wide .chat-stage-main > .chat-log-wrap,
+.chat-shell.is-chat-focus.is-chat-wide .chat-compose-body {
+  width: 100%;
+  max-width: none;
+}
+.chat-shell.is-chat-focus .chat-row,
+.chat-shell.is-chat-focus .chat-turn {
+  max-width: 100%;
 }
 .chat-shell.is-code-context .chat-stage-main > .chat-log-wrap {
   flex: 0 1 var(--chat-code-log-w);

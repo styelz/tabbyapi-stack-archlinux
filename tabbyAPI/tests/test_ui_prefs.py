@@ -23,6 +23,7 @@ class PrefsNormalizeTests(unittest.TestCase):
         self.assertEqual(out["layout"]["filesOpen"], True)
         self.assertEqual(out["layout"]["gitOpen"], False)
         self.assertEqual(out["layout"]["chatOpen"], True)
+        self.assertEqual(out["layout"]["chatWide"], False)
         self.assertEqual(out["layout"]["filesFr"], [2.0, 1.0, 1.0, 1.0])
         self.assertEqual(out["wsOpen"], {})
         self.assertEqual(out["extraFolders"], [])
@@ -94,7 +95,7 @@ class PrefsStoreTests(unittest.TestCase):
             {
                 "theme": "glacier",
                 "mode": "light",
-                "layout": {"filesOpen": False, "gitOpen": True, "chatOpen": False},
+                "layout": {"filesOpen": False, "gitOpen": True, "chatOpen": False, "chatWide": True},
                 "extraFolders": ["Client"],
             },
         )
@@ -104,6 +105,7 @@ class PrefsStoreTests(unittest.TestCase):
         self.assertFalse(loaded["layout"]["filesOpen"])
         self.assertTrue(loaded["layout"]["gitOpen"])
         self.assertFalse(loaded["layout"]["chatOpen"])
+        self.assertTrue(loaded["layout"]["chatWide"])
         self.assertEqual(loaded["extraFolders"], ["Client"])
 
 

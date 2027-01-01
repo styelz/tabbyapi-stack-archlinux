@@ -62,6 +62,7 @@ EMPTY_LAYOUT = {
     "changesOpen": True,
     "gitOpen": False,
     "chatOpen": True,
+    "chatWide": False,
 }
 
 EMPTY_PREFS = {
@@ -205,6 +206,7 @@ def _normalize_layout(raw: Any) -> dict[str, Any]:
         "changesOpen": _bool(src.get("changesOpen"), True),
         "gitOpen": _bool(src.get("gitOpen"), False),
         "chatOpen": _bool(src.get("chatOpen"), True),
+        "chatWide": _bool(src.get("chatWide"), False),
     }
 
 

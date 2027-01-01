@@ -48,6 +48,10 @@ function mountChat(root) {
           <button class="rail-toggle" type="button" id="chat-sidebar-toggle" aria-label="Hide sidebar" title="Hide sidebar">${CHEVRON_SVG}</button>
           <span class="chat-title" id="chat-title">New chat</span>
           <span class="spacer"></span>
+          <div class="chat-mode" id="chat-width" role="group" aria-label="Chat width">
+            <button type="button" class="chat-mode-btn is-active" data-width="narrow">Narrow</button>
+            <button type="button" class="chat-mode-btn" data-width="full">Full</button>
+          </div>
           <div class="chat-mode" id="chat-mode" role="group" aria-label="Chat mode">
             <button type="button" class="chat-mode-btn is-active" data-mode="chat">Chat</button>
             <button type="button" class="chat-mode-btn" data-mode="code">Code</button>
@@ -1510,6 +1514,7 @@ function mountChat(root) {
   let splitW = clampStored(layoutNow.splitW, SPLIT_W_DEFAULT, SPLIT_W_MIN, SPLIT_W_MAX);
   let termH = clampStored(layoutNow.termH, TERM_H_DEFAULT, TERM_H_MIN, 800);
   let composeH = clampStored(layoutNow.composeH, 0, 0, 800);
+  let chatWide = layoutNow.chatWide === true;
   let filesFr = readFilesFr();
   const STATIC_COMMANDS = [
     { slash: "/help", send: "help", hint: "Usage guide" },
@@ -1826,6 +1831,7 @@ function mountChat(root) {
       btn.setAttribute("aria-pressed", on ? "true" : "false");
     });
     if (filesPane) filesPane.hidden = !code || !filesOpen;
+    paintChatWidth();
     if (attachBtn) {
       attachBtn.setAttribute("aria-label", code ? "Attach files" : "Attach image or files");
       attachBtn.title = code ? "Attach image or project files" : "Attach image or files";
@@ -8346,6 +8352,24 @@ function mountChat(root) {
     if (termOpen) fitTerm();
   }
 
+  function paintChatWidth() {
+    const code = activeMode() === "code";
+    shell.classList.toggle("is-chat-wide", chatWide);
+    const widthGroup = root.querySelector("#chat-width");
+    if (widthGroup) widthGroup.hidden = code;
+    root.querySelectorAll("#chat-width [data-width]").forEach((btn) => {
+      const on = (btn.dataset.width === "full") === chatWide;
+      btn.classList.toggle("is-active", on);
+      btn.setAttribute("aria-pressed", on ? "true" : "false");
+    });
+  }
+
+  function setChatWide(next) {
+    chatWide = Boolean(next);
+    paintChatWidth();
+    persistLayout();
+  }
+
   function persistLayout() {
     const layout = {
       sidebarHidden: shell.classList.contains("is-sidebar-hidden"),
@@ -8360,6 +8384,7 @@ function mountChat(root) {
       changesOpen,
       gitOpen,
       chatOpen,
+      chatWide,
     };
     if (!narrowChat.matches) layout.filesOpen = filesOpen;
     else layout.filesOpen = uiLayout().filesOpen !== false;
@@ -8692,6 +8717,7 @@ function mountChat(root) {
   }
 
   applyPaneWidths();
+  paintChatWidth();
   applyFilesFr();
   if (composeH > 0) setComposeH(composeH, false);
   else applyComposeH();
@@ -16553,6 +16579,14 @@ function mountChat(root) {
     if (!btn) return;
     setChatMode(btn.dataset.mode);
   });
+  const chatWidthGroup = root.querySelector("#chat-width");
+  if (chatWidthGroup) {
+    chatWidthGroup.addEventListener("click", (event) => {
+      const btn = event.target.closest("[data-width]");
+      if (!btn) return;
+      setChatWide(btn.dataset.width === "full");
+    });
+  }
   if (agentBtn && agentMenu) {
     agentBtn.addEventListener("click", () => {
       if (modelLoading || agentBtn.disabled) return;
