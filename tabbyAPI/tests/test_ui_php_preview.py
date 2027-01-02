@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import unittest
+from unittest import mock
 
 from ui import php_preview
 
@@ -46,6 +47,18 @@ class PhpPreviewHelperTests(unittest.TestCase):
         out = php_preview.rewrite_cookie_path("sid=abc; Path=/", prefix)
         self.assertIn(f"Path={prefix}/", out)
         self.assertIn("sid=abc", out)
+
+    def test_install_php_runs_apt_as_root_without_sudo(self):
+        with mock.patch("ui.php_preview.codebox.run_shell") as ran:
+            ran.side_effect = [(0, ""), (0, "")]
+            php_preview._install_php("u", "c")
+        command = ran.call_args_list[0].args[2]
+        self.assertNotIn("sudo", command)
+        self.assertIn("apt-get install", command)
+        self.assertIn("php-cli", command)
+        self.assertTrue(ran.call_args_list[0].kwargs.get("as_root"))
+        self.assertEqual(ran.call_args_list[1].args[2], "command -v php >/dev/null")
+        self.assertFalse(ran.call_args_list[1].kwargs.get("as_root"))
 
 
 if __name__ == "__main__":

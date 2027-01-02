@@ -300,6 +300,21 @@ def exec_args(username: str, chat_id: str, argv: list[str]) -> list[str]:
     return out
 
 
+def exec_root_args(username: str, chat_id: str, argv: list[str]) -> list[str]:
+    """docker exec argv as root. Used for image packages the sandbox user cannot sudo."""
+    return [
+        docker_bin(),
+        "exec",
+        "-i",
+        "-u",
+        "0:0",
+        "-w",
+        WORK_DIR,
+        container_name(username, chat_id),
+        *argv,
+    ]
+
+
 def _run(argv: list[str], timeout: float = 60) -> subprocess.CompletedProcess:
     try:
         return subprocess.run(
@@ -464,16 +479,20 @@ def run_shell(
     timeout: float | None = None,
     max_bytes: int | None = None,
     network: bool = False,
+    as_root: bool = False,
 ) -> tuple[int, str]:
     """Run one command in the chat container. Returns (exit_code, output)."""
     text = str(command or "").strip()
     if not text:
         return 0, ""
-    if network:
+    if network and not as_root:
         argv = oneshot_args(username, chat_id, text)
     else:
         ensure_container(username, chat_id)
-        argv = exec_args(username, chat_id, ["bash", "-lc", text])
+        if as_root:
+            argv = exec_root_args(username, chat_id, ["bash", "-lc", text])
+        else:
+            argv = exec_args(username, chat_id, ["bash", "-lc", text])
     if timeout is None:
         limit = float(SHELL_TIMEOUT_S)
     else:

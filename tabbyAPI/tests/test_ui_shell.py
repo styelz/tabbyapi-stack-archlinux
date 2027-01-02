@@ -64,6 +64,16 @@ class ShellJailTests(unittest.TestCase):
             (root.parent / "c.codebox" / "group").read_text(),
         )
 
+    def test_root_exec_runs_as_uid_zero(self):
+        with mock.patch("ui.codebox.shutil.which", return_value="/usr/bin/docker"):
+            cmd = codebox.exec_root_args("alice", "c", ["bash", "-lc", "id"])
+        self.assertEqual(cmd[0], "/usr/bin/docker")
+        self.assertEqual(cmd[1], "exec")
+        self.assertIn("-u", cmd)
+        self.assertEqual(cmd[cmd.index("-u") + 1], "0:0")
+        self.assertEqual(cmd[-3:], ["bash", "-lc", "id"])
+        self.assertNotIn("1000:1000", cmd)
+
     def test_shell_timeout_is_clamped(self):
         self.assertEqual(codebox.SHELL_TIMEOUT_S, 600)
         self.assertEqual(codebox.SHELL_TIMEOUT_MAX_S, 1200)

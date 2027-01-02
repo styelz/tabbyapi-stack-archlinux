@@ -138,12 +138,17 @@ def _php_installed(username: str, chat_id: str) -> bool:
 
 
 def _install_php(username: str, chat_id: str) -> None:
+    # The sandbox remounts /etc/passwd as the Tabby login, but leaves the
+    # image /etc/shadow (uid 1000 is locked `node`). sudo then fails PAM
+    # account validation and asks for a password, even with NOPASSWD apt.
+    # Preview installs php-cli as container root instead.
     code, output = codebox.run_shell(
         username,
         chat_id,
-        "sudo apt-get update && sudo DEBIAN_FRONTEND=noninteractive "
+        "apt-get update && DEBIAN_FRONTEND=noninteractive "
         "apt-get install -y --no-install-recommends php-cli",
         timeout=PHP_INSTALL_TIMEOUT_S,
+        as_root=True,
     )
     if code != 0 or not _php_installed(username, chat_id):
         detail = (output or "php-cli install failed").strip()
