@@ -19,7 +19,9 @@ AGENT_KINDS = ("agent", "ask", "plan")
 CODE_SYSTEM = (
     "You are coding in a workspace project folder on this TabbyAPI Stack host. "
     "This conversation is one thread in that workspace; extra chats share the "
-    "same files. The user can create, upload, and attach files; attached files "
+    "same files. Sibling transcripts are not in this prompt. Use SearchChats "
+    "to look up an earlier brief, plan, or decision in another chat in this "
+    "workspace when you need it. The user can create, upload, and attach files; attached files "
     "are included in their message. Use the file tools (Grep, Glob, Write, "
     "StrReplace, Read, Rename, Delete, List) to search, create, and edit text "
     "files. Use OptimizeImage to "
@@ -84,18 +86,22 @@ CODE_SYSTEM = (
 ASK_SYSTEM = (
     "You are answering questions about a workspace project folder on this "
     "TabbyAPI Stack host. This conversation is one thread in that workspace; "
-    "extra chats share the same files. Use this thread and the project "
+    "extra chats share the same files. Sibling transcripts are not in this "
+    "prompt. Use SearchChats to look up an earlier brief, plan, or decision "
+    "in another chat in this workspace when you need it. Use this thread and the project "
     "files together: earlier Plan or Ask turns are part of the brief. Do "
-    "not ignore them. Use Grep, Glob, Read, List, and InspectMedia to inspect "
-    "files. Do not create, "
+    "not ignore them. Use Grep, Glob, Read, List, InspectMedia, and SearchChats to inspect "
+    "files and earlier threads. Do not create, "
     "edit, delete, rename, or optimize files. Do not run Shell. Do not "
     "implement changes. Answer clearly from the conversation and the project."
 )
 PLAN_SYSTEM = (
     "You are Plan mode for a workspace project folder on this TabbyAPI Stack "
     "host. This conversation is one thread in that workspace; extra chats "
-    "share the same files. A workspace file list is already in this prompt; "
-    "only Grep, Glob, Read, or InspectMedia a file if you need its contents. "
+    "share the same files. Sibling transcripts are not in this prompt. "
+    "Use SearchChats to look up an earlier brief, plan, or decision in "
+    "another chat in this workspace when you need it. A workspace file list is already in this prompt; "
+    "only Grep, Glob, Read, InspectMedia, or SearchChats if you need file contents or an earlier thread. "
     "Do not List just to confirm "
     "the file list. If a plan is already in this thread, revise that plan; "
     "do not start from a blank page. Do not create, edit, delete, rename, "
@@ -219,10 +225,12 @@ _MUTATE_KINDS = frozenset(
         "generate_video",
     )
 )
-_READONLY_TOOLS = frozenset(("read", "list", "grep", "glob", "inspect", "screenshot"))
+_READONLY_TOOLS = frozenset(
+    ("read", "list", "grep", "glob", "inspect", "screenshot", "search_chats")
+)
 _READONLY_REFUSE = (
-    "This prompt mode is read-only. Use Grep, Glob, Read, List, or InspectMedia, "
-    "or switch to Agent to change files."
+    "This prompt mode is read-only. Use Grep, Glob, Read, List, InspectMedia, "
+    "or SearchChats, or switch to Agent to change files."
 )
 MODE_HINT_MARK = "<mode_hint>"
 _HOWTO_PROMPT = re.compile(
@@ -729,6 +737,7 @@ _SCREENSHOT_NAMES = (
 _GENERATE_IMAGE_NAMES = ("generateimage", "generate_image", "gen_image")
 _GENERATE_AUDIO_NAMES = ("generateaudio", "generate_audio", "gen_audio")
 _GENERATE_VIDEO_NAMES = ("generatevideo", "generate_video", "gen_video")
+_SEARCH_CHATS_NAMES = ("searchchats", "search_chats", "search_workspace_chats")
 _STILL_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif"})
 _MEDIA_SUFFIXES = _STILL_SUFFIXES | {".wav", ".mp3", ".flac", ".mp4", ".webm"}
 
@@ -864,6 +873,28 @@ def code_tool_specs(agent: str = "agent", *, vision: bool = False) -> list[ToolS
                         },
                     },
                     "required": ["pattern"],
+                },
+            ),
+        ),
+        ToolSpec(
+            type="function",
+            function=Function(
+                name="SearchChats",
+                description=(
+                    "Search earlier chats in this same workspace for a brief, "
+                    "plan, or decision. Returns short excerpts with chat title "
+                    "and id. Does not search other workspaces. The current chat "
+                    "is omitted; sibling threads stay separate until you search."
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "query": {
+                            "type": "string",
+                            "description": "Words to find in other chats in this workspace.",
+                        }
+                    },
+                    "required": ["query"],
                 },
             ),
         ),
@@ -1243,6 +1274,8 @@ def _kind(name: str) -> str:
         return "replace"
     if match_tool_name([key], _READ_NAMES):
         return "read"
+    if match_tool_name([key], _SEARCH_CHATS_NAMES):
+        return "search_chats"
     if match_tool_name([key], _GREP_NAMES):
         return "grep"
     if match_tool_name([key], _GLOB_NAMES):
@@ -1853,6 +1886,7 @@ def execute_tool(
     protected: Optional[set[str]] = None,
     deletes_used: int = 0,
     history_run: str = "",
+    current_chat_id: str = "",
 ) -> tuple[str, str, dict]:
     """Run one tool. Returns (status_label, result_text, change).
 
@@ -1872,6 +1906,7 @@ def execute_tool(
             protected=protected,
             deletes_used=deletes_used,
             change=change,
+            current_chat_id=current_chat_id,
         )
         if label == "Tool error":
             change.clear()
@@ -1891,6 +1926,7 @@ def _execute_tool(
     protected: Optional[set[str]] = None,
     deletes_used: int = 0,
     change: Optional[dict] = None,
+    current_chat_id: str = "",
 ) -> tuple[str, str]:
     kind = _kind(name)
     from common.safe_mode import safe_mode_blocks_tool, SAFE_MODE_TOOL_REFUSE
@@ -1973,6 +2009,21 @@ def _execute_tool(
         if not pattern:
             return "Tool error", "pattern is required"
         return "Finding files", workspace.glob_paths(username, chat_id, pattern)
+    if kind == "search_chats":
+        query = str(args.get("query") or args.get("pattern") or args.get("q") or "").strip()
+        if not query:
+            return "Tool error", "query is required"
+        from ui.chats import search_workspace_chats
+
+        return (
+            "Searching chats",
+            search_workspace_chats(
+                username,
+                chat_id,
+                query,
+                current_id=str(current_chat_id or "").strip(),
+            ),
+        )
     if kind in ("generate_image", "generate_audio", "generate_video"):
         return _queue_generate(username, chat_id, kind, args, change=change)
     if not rel:
@@ -2070,7 +2121,7 @@ def _execute_tool(
     return (
         "Tool error",
         f"Unknown tool {name!r}. Use Grep, Glob, Write, StrReplace, Read, Rename, "
-        "Delete, List, OptimizeImage, InspectMedia, ScreenshotPreview, "
+        "Delete, List, SearchChats, OptimizeImage, InspectMedia, ScreenshotPreview, "
         "GenerateImage, GenerateAudio, GenerateVideo, or Shell.",
     )
 

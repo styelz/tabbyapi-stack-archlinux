@@ -17,7 +17,9 @@ SAFE_MODE_TOOL_REFUSE = (
     "Safe Mode is on for this model. Chat only. "
     "Model-initiated tools and Code Agent actions are disabled."
 )
-_READONLY_KINDS = frozenset(("read", "list", "grep", "glob", "inspect", "screenshot"))
+_READONLY_KINDS = frozenset(
+    ("read", "list", "grep", "glob", "inspect", "screenshot", "search_chats")
+)
 _TOOL_KEYS = ("tools", "functions", "tool_choice", "parallel_tool_calls")
 CODE_READONLY_HEADER = "x-tabby-code-readonly"
 
@@ -58,6 +60,8 @@ def _kind_for_name(name: str) -> str:
             "inspect": "inspect",
             "inspectmedia": "inspect",
             "screenshot": "screenshot",
+            "searchchats": "search_chats",
+            "search_chats": "search_chats",
         }
         return aliases.get(key, "")
 

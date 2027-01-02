@@ -2194,7 +2194,8 @@ function mountChat(root) {
     const previewAsTab = previewOpen && isPreviewTab(tab);
     const viewingFile = Boolean(tab) && !previewAsTab;
     const showEditorWhenOpen = Boolean(tab) && !previewAsTab;
-    const dockedPreview = previewOpen && !previewAsTab;
+    // Dock beside a file. Chat stays the grouped tab until Preview is active.
+    const dockedPreview = previewOpen && viewingFile;
     const hasCodeView = viewingFile || dockedPreview || previewAsTab;
     // Opening a file stays in the tab group. Split only after a tab is dragged out.
     const torn = code && chatBeside && hasCodeView;
@@ -7417,7 +7418,8 @@ function mountChat(root) {
     else if (!browserTabs.length) addBrowserTab(spec);
     else loadBrowserTab(activeBrowserTabRow(), spec);
     if (filesPreviewBtn) filesPreviewBtn.classList.add("is-on");
-    paintTabsAndFiles();
+    if (activeTab !== PREVIEW_TAB) activateTab(PREVIEW_TAB);
+    else paintTabsAndFiles();
   }
 
   async function openSite() {
@@ -15345,13 +15347,14 @@ function mountChat(root) {
     }).filter((item) => item.name);
   }
 
-  async function executeWorkspaceTool(chatId, name, args, agent, userText, historyRun, onRetry) {
+  async function executeWorkspaceTool(chatId, name, args, agent, userText, historyRun, onRetry, threadId) {
     const body = JSON.stringify({
       name,
       arguments: args,
       agent,
       user_text: userText || "",
       history_run: historyRun || "",
+      thread_id: threadId || "",
     });
     const maxTries = 6;
     let lastErr = null;
@@ -15962,7 +15965,8 @@ function mountChat(root) {
                   processing: true,
                   note: "Lost the connection. Retrying the write.",
                 });
-              }
+              },
+              chatId
             );
           } catch (err) {
             if (err && err.name === "AbortError") throw err;

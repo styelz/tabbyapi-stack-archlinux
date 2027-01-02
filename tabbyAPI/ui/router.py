@@ -1068,6 +1068,7 @@ async def ui_workspace_tool(chat_id: str, request: Request, _user: str = Depends
     agent = normalize_agent(body.get("agent"))
     user_text = str(body.get("user_text") or "")
     history_run = str(body.get("history_run") or "")
+    thread_id = str(body.get("thread_id") or body.get("current_chat_id") or "").strip()
     from common.phrase_switch import profile_safe_mode
     from common.safe_mode import SAFE_MODE_AGENT_DETAIL, safe_mode_blocks_tool
 
@@ -1082,6 +1083,7 @@ async def ui_workspace_tool(chat_id: str, request: Request, _user: str = Depends
             agent=agent,
             user_text=user_text,
             history_run=history_run,
+            current_chat_id=thread_id or cid,
         )
     except (ValueError, FileNotFoundError, OSError) as exc:
         raise HTTPException(400, str(exc)) from exc

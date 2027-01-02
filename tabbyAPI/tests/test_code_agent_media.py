@@ -22,12 +22,19 @@ class CodeToolSpecTests(unittest.TestCase):
             "GenerateImage",
             "GenerateAudio",
             "GenerateVideo",
+            "SearchChats",
         ):
             self.assertIn(name, names)
 
     def test_ask_is_readonly_plus_inspect(self):
         names = [spec.function.name for spec in code_agent.code_tool_specs("ask")]
-        self.assertEqual(set(names), {"Read", "List", "Grep", "Glob", "InspectMedia"})
+        self.assertEqual(
+            set(names),
+            {"Read", "List", "Grep", "Glob", "InspectMedia", "SearchChats"},
+        )
+        plan = [spec.function.name for spec in code_agent.code_tool_specs("plan")]
+        self.assertIn("SearchChats", plan)
+        self.assertNotIn("Write", plan)
 
     def test_screenshot_preview_only_when_vision(self):
         off = [spec.function.name for spec in code_agent.code_tool_specs("agent")]
@@ -53,6 +60,10 @@ class CodeToolSpecTests(unittest.TestCase):
         self.assertIn("/work/.venv", code_agent.CODE_SYSTEM)
         self.assertIn("markdown fence", code_agent.CODE_SYSTEM)
         self.assertIn("dump whole files in chat", code_agent.CODE_SYSTEM)
+        self.assertIn("SearchChats", code_agent.CODE_SYSTEM)
+        self.assertIn("SearchChats", code_agent.ASK_SYSTEM)
+        self.assertIn("SearchChats", code_agent.PLAN_SYSTEM)
+        self.assertIn("extra chats share the", code_agent.CODE_SYSTEM)
 
     def test_generate_video_exposes_source_image(self):
         specs = {
@@ -61,6 +72,12 @@ class CodeToolSpecTests(unittest.TestCase):
         }
         props = specs["GenerateVideo"]["properties"]
         self.assertIn("source_image", props)
+
+    def test_search_chats_kind_does_not_collide_with_grep(self):
+        self.assertEqual(code_agent._kind("SearchChats"), "search_chats")
+        self.assertEqual(code_agent._kind("search_chats"), "search_chats")
+        self.assertEqual(code_agent._kind("Grep"), "grep")
+        self.assertEqual(code_agent._kind("search"), "grep")
 
 
 class GenerateToolTests(unittest.TestCase):

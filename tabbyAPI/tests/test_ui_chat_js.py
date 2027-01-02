@@ -294,6 +294,7 @@ require("vm").runInNewContext(code, { sandbox, require, process, console });
         self.assertIn("tabbyIsNetworkDrop(err)", tool_src)
         self.assertIn("tabbyLooksLikeRestart(err)", tool_src)
         self.assertIn("typeof onRetry === \"function\"", tool_src)
+        self.assertIn("thread_id: threadId || \"\"", tool_src)
         self.assertNotIn("throw new Error", tool_src)
 
     def test_drops_persist_media_echo_in_store(self):
@@ -446,6 +447,17 @@ require("vm").runInNewContext(code, { sandbox, require, process, console });
         )[0]
         self.assertIn("image_url", outbound)
         self.assertIn("item.imageData", outbound)
+
+    def test_search_chats_sends_the_current_thread_id(self):
+        self.assertIn(
+            "async function executeWorkspaceTool(chatId, name, args, agent, userText, historyRun, onRetry, threadId)",
+            self.src,
+        )
+        tool_src = self.src.split("async function executeWorkspaceTool(")[1].split(
+            "function normalizeToolChange("
+        )[0]
+        self.assertIn("thread_id: threadId || \"\"", tool_src)
+        self.assertIn("chatId", self.src.split("ran = await executeWorkspaceTool(")[1].split("} catch (err)")[0])
 
     def test_finished_reply_keeps_elapsed_time(self):
         self.assertIn("item.elapsed_s = elapsedSec", self.src)
@@ -603,6 +615,8 @@ require("vm").runInNewContext(code, { sandbox, require, process, console });
         self.assertIn('id="chat-preview"', self.src)
         self.assertIn("function showPreview(", self.src)
         self.assertIn("function isPreviewTab(", self.src)
+        mint = self.src.split("function showPreviewFromMint")[1].split("async function openSite")[0]
+        self.assertIn("activateTab(PREVIEW_TAB)", mint)
         self.assertIn('id="chat-preview-tab"', self.src)
         self.assertIn("function dockPreview()", self.src)
         css = CHAT_CSS.read_text(encoding="utf-8")
@@ -1305,6 +1319,7 @@ class ChatJsCodeTabLayoutTests(unittest.TestCase):
         stage = self.src.split("function stageSplit()")[1].split("function paintChatLogToggle")[0]
         self.assertIn("const torn = code && chatBeside && hasCodeView;", stage)
         self.assertIn("else showLog = !hasCodeView;", stage)
+        self.assertIn("const dockedPreview = previewOpen && viewingFile;", stage)
         self.assertNotIn("const fold = code && (showEditor || dockedPreview);", stage)
         self.assertIn("let chatBeside = false;", self.src)
         open_file = self.src.split("function openFileTab(path, opts)")[1].split("function openHistoryTab")[0]
@@ -1373,6 +1388,17 @@ sandbox.activeTab = "";
 sandbox.tab = null;
 const chat = fn(sandbox);
 if (!chat.showLog || chat.showEditor) throw new Error("chat tab did not restore the transcript");
+sandbox.previewOpen = true;
+const chatWithPreview = fn(sandbox);
+if (!chatWithPreview.showLog || chatWithPreview.previewAsTab || chatWithPreview.dockedPreview) {
+  throw new Error("chat tab hid the transcript while Preview stayed inactive");
+}
+sandbox.activeTab = "__preview__";
+sandbox.tab = { path: "__preview__", kind: "preview" };
+const previewTab = fn(sandbox);
+if (!previewTab.previewAsTab || previewTab.showLog || previewTab.showEditor) {
+  throw new Error("preview tab did not take the grouped pane");
+}
 process.stdout.write("ok");
 """
         proc = __import__("subprocess").run(

@@ -706,6 +706,175 @@ def workspace_thread_ids(username: str, root_id: str) -> list[str]:
     ]
 
 
+MAX_CHAT_SEARCH_HITS = 8
+MAX_CHAT_SEARCH_EXCERPT = 240
+MAX_CHAT_SEARCH_RESULT = 3500
+_CHAT_SEARCH_ROLES = frozenset(("user", "assistant"))
+
+
+def workspace_chat_ids(username: str, chat_id: str) -> list[str]:
+    """Workspace root plus nested Code chats that share that project folder."""
+    raw = str(chat_id or "").strip()
+    if not raw:
+        return []
+    try:
+        root = workspace_root_chat_id(username, raw)
+    except ValueError:
+        return []
+    ids = [root] if root else []
+    for thread_id in workspace_thread_ids(username, root):
+        if thread_id and thread_id not in ids:
+            ids.append(thread_id)
+    return ids
+
+
+def _chat_by_id(store: dict[str, Any], chat_id: str) -> Optional[dict[str, Any]]:
+    want = str(chat_id or "").strip()
+    if not want:
+        return None
+    for chat in store.get("chats") or []:
+        if isinstance(chat, dict) and str(chat.get("id") or "") == want:
+            return chat
+    return None
+
+
+def _message_search_text(item: Any) -> str:
+    if not isinstance(item, dict):
+        return ""
+    if str(item.get("role") or "") not in _CHAT_SEARCH_ROLES:
+        return ""
+    parts: list[str] = []
+    content = item.get("content")
+    if isinstance(content, str):
+        if content.strip():
+            parts.append(content)
+    elif isinstance(content, list):
+        for part in content:
+            if isinstance(part, dict):
+                text = str(part.get("text") or "").strip()
+                if text:
+                    parts.append(text)
+            elif isinstance(part, str) and part.strip():
+                parts.append(part)
+    reasoning = str(item.get("reasoning") or "").strip()
+    if reasoning:
+        parts.append(reasoning)
+    return "\n".join(parts)
+
+
+def _collapse_ws(text: str) -> str:
+    return re.sub(r"\s+", " ", str(text or "")).strip()
+
+
+def _search_excerpt(text: str, query: str, limit: int = MAX_CHAT_SEARCH_EXCERPT) -> str:
+    body = _collapse_ws(text)
+    needle = _collapse_ws(query).lower()
+    if not body:
+        return ""
+    if not needle:
+        return body[:limit] + ("…" if len(body) > limit else "")
+    idx = body.lower().find(needle)
+    if idx < 0:
+        tokens = [tok for tok in needle.split() if tok]
+        idx = min((body.lower().find(tok) for tok in tokens if tok in body.lower()), default=-1)
+    if idx < 0:
+        snippet = body[:limit]
+        return snippet + ("…" if len(body) > limit else "")
+    radius = max(24, (limit - len(needle)) // 2)
+    start = max(0, idx - radius)
+    end = min(len(body), idx + max(len(needle), 1) + radius)
+    snippet = body[start:end]
+    if start > 0:
+        snippet = "…" + snippet
+    if end < len(body):
+        snippet = snippet + "…"
+    if len(snippet) > limit + 2:
+        snippet = snippet[: limit + 1].rstrip() + "…"
+    return snippet
+
+
+def _query_hits(text: str, query: str) -> bool:
+    hay = _collapse_ws(text).lower()
+    needle = _collapse_ws(query).lower()
+    if not hay or not needle:
+        return False
+    if needle in hay:
+        return True
+    tokens = [tok for tok in needle.split() if tok]
+    return bool(tokens) and all(tok in hay for tok in tokens)
+
+
+def search_workspace_chats(
+    username: str,
+    chat_id: str,
+    query: str,
+    *,
+    current_id: str = "",
+) -> str:
+    """Search earlier Code chats that share this workspace. Never crosses users."""
+    needle = str(query or "").strip()
+    if not needle:
+        return "query is required"
+    store = load_store(username)
+    allowed = workspace_chat_ids(username, chat_id)
+    if not allowed:
+        return "No chats in this workspace."
+    current = str(current_id or chat_id or "").strip()
+    if current and current not in allowed:
+        try:
+            current_root = workspace_root_chat_id(username, current)
+        except ValueError:
+            current_root = ""
+        if current_root not in allowed:
+            current = str(chat_id or "").strip()
+    hits: list[str] = []
+    omitted_current = 0
+    for cid in allowed:
+        chat = _chat_by_id(store, cid)
+        if not chat:
+            continue
+        if str(chat.get("mode") or "") != "code":
+            continue
+        title = str(chat.get("title") or "New chat").strip() or "New chat"
+        matched: list[str] = []
+        if _query_hits(title, needle):
+            matched.append(f"  title: {_search_excerpt(title, needle)}")
+        for item in chat.get("messages") or []:
+            text = _message_search_text(item)
+            if not text or not _query_hits(text, needle):
+                continue
+            role = str(item.get("role") or "message")
+            matched.append(f"  {role}: {_search_excerpt(text, needle)}")
+            if len(matched) >= 3:
+                break
+        if not matched:
+            continue
+        if current and cid == current:
+            omitted_current += len(matched)
+            continue
+        block = [f'Chat "{title}" (id {cid})']
+        block.extend(matched)
+        hits.append("\n".join(block))
+        if len(hits) >= MAX_CHAT_SEARCH_HITS:
+            break
+    header = (
+        "Matches in other chats in this workspace. "
+        "The current chat is omitted so sibling threads stay separate."
+    )
+    if omitted_current:
+        header += f" {omitted_current} match(es) in the current chat were omitted."
+    if not hits:
+        if omitted_current:
+            return header + "\nNo matches in other chats in this workspace."
+        return "No matches in other chats in this workspace."
+    body = header + "\n\n" + "\n\n".join(hits)
+    if len(hits) >= MAX_CHAT_SEARCH_HITS:
+        body += f"\n\n…stopped after {MAX_CHAT_SEARCH_HITS} chats"
+    if len(body) > MAX_CHAT_SEARCH_RESULT:
+        body = body[: MAX_CHAT_SEARCH_RESULT - 1].rstrip() + "…"
+    return body
+
+
 def _message_key(item: Any) -> Optional[tuple[str, str]]:
     if not isinstance(item, dict):
         return None

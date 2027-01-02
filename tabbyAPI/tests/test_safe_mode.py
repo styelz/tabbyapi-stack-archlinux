@@ -219,6 +219,7 @@ class SafeModeHelperTests(unittest.TestCase):
             self.assertFalse(safe_mode_blocks_tool("Grep"))
             self.assertFalse(safe_mode_blocks_tool("List"))
             self.assertFalse(safe_mode_blocks_tool("Glob"))
+            self.assertFalse(safe_mode_blocks_tool("SearchChats"))
 
     def test_switch_from_safe_to_unrestricted_restores_tools(self):
         mapping = {
