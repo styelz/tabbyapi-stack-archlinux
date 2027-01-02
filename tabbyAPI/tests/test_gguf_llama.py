@@ -10,6 +10,7 @@ from sidecar.llama_adapter import (
     adapt_chat_payload,
     completion_tokens_from_sse_line,
     cut_at_stop,
+    prompt_progress_fields,
     prompt_progress_usage,
     rewrite_sse_line,
 )
@@ -247,8 +248,18 @@ class LlamaAdapterTests(unittest.TestCase):
         self.assertEqual(event["usage"]["total_tokens"], 120)
         self.assertEqual(event["choices"][0]["delta"], {})
         self.assertEqual(
+            event["prompt_progress"],
+            {"total": 120, "cache": 0, "processed": 32, "time_ms": 800},
+        )
+        self.assertEqual(
             prompt_progress_usage({"prompt_progress": {"total": 18698}}),
             {"prompt_tokens": 18698, "completion_tokens": 0, "total_tokens": 18698},
+        )
+        self.assertEqual(
+            prompt_progress_fields(
+                {"prompt_progress": {"total": 120, "cache": 0, "processed": 32, "time_ms": 800}}
+            ),
+            {"total": 120, "cache": 0, "processed": 32, "time_ms": 800},
         )
 
     def test_rewrite_sse_drops_empty_prefill_progress(self):

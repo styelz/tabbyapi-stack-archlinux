@@ -485,6 +485,115 @@ class GpuModeTests(unittest.TestCase):
         self.assertEqual(raw, b"\x89PNG")
         self.assertEqual(posted["graph"]["1"]["class_type"], "UnetLoaderGGUF")
 
+    def test_prefixed_wireframe_stays_on_qwen_when_flux_is_installed(self):
+        from common.gpu_mode import generate_image
+
+        posted = {}
+
+        def fake_request(method, url, payload=None, timeout=30):
+            if method == "POST":
+                posted["graph"] = (payload or {}).get("prompt") or {}
+                return {"prompt_id": "job-wire"}
+            return {
+                "job-wire": {
+                    "status": {"status_str": "success", "completed": True},
+                    "outputs": {"8": {"images": [{"filename": "out.png"}]}},
+                }
+            }
+
+        prompt = (
+            "qwen-image: whale anatomy diagram with wireframe overlay of "
+            "internal organs"
+        )
+        with mock.patch("common.gpu_mode.comfy_up", return_value=True), mock.patch(
+            "common.gpu_mode.flux_checkpoint_ready", return_value=True
+        ), mock.patch("common.gpu_mode.request_json", side_effect=fake_request), mock.patch(
+            "common.gpu_mode.fetch_comfy_file", return_value=b"\x89PNG"
+        ), mock.patch("common.gpu_mode.strip_png_text", side_effect=lambda raw: raw):
+            raw = generate_image(prompt)
+        self.assertEqual(raw, b"\x89PNG")
+        self.assertEqual(posted["graph"]["1"]["class_type"], "UnetLoaderGGUF")
+
+    def test_generate_image_switches_flux_then_back_to_qwen(self):
+        from common.gpu_mode import generate_image
+
+        graphs = []
+        jobs = {"n": 0}
+
+        def fake_request(method, url, payload=None, timeout=30):
+            if method == "POST":
+                jobs["n"] += 1
+                graphs.append((payload or {}).get("prompt") or {})
+                return {"prompt_id": f"job-{jobs['n']}"}
+            prompt_id = url.rsplit("/", 1)[-1]
+            return {
+                prompt_id: {
+                    "status": {"status_str": "success", "completed": True},
+                    "outputs": {"8": {"images": [{"filename": "out.png"}]}},
+                }
+            }
+
+        with mock.patch("common.gpu_mode.comfy_up", return_value=True), mock.patch(
+            "common.gpu_mode.flux_checkpoint_ready", return_value=True
+        ), mock.patch("common.gpu_mode.request_json", side_effect=fake_request), mock.patch(
+            "common.gpu_mode.fetch_comfy_file", return_value=b"\x89PNG"
+        ), mock.patch("common.gpu_mode.strip_png_text", side_effect=lambda raw: raw):
+            generate_image("qwen-image: bio lab interior")
+            generate_image("a fox asleep under maple trees")
+            generate_image(
+                "qwen-image: whale anatomy diagram with wireframe overlay of "
+                "internal organs"
+            )
+        self.assertEqual(
+            [graph["1"]["class_type"] for graph in graphs],
+            ["UnetLoaderGGUF", "CheckpointLoaderSimple", "UnetLoaderGGUF"],
+        )
+
+    def test_still_loading_flux_history_is_not_a_finished_failure(self):
+        from urllib.error import HTTPError
+
+        from common.gpu_mode import generate_image
+
+        polls = {"history": 0}
+
+        def fake_request(method, url, payload=None, timeout=30):
+            if method == "POST":
+                return {"prompt_id": "job-flux-load"}
+            if url.endswith("/queue"):
+                if polls["history"] < 3:
+                    return {
+                        "queue_running": [[1, "job-flux-load", {}, {}, []]],
+                        "queue_pending": [],
+                    }
+                return {"queue_running": [], "queue_pending": []}
+            polls["history"] += 1
+            if polls["history"] == 1:
+                raise HTTPError(url, 500, "busy loading Flux", hdrs={}, fp=None)
+            if polls["history"] < 3:
+                return {
+                    "job-flux-load": {
+                        "status": {"status_str": "success", "completed": True},
+                        "outputs": {},
+                    }
+                }
+            return {
+                "job-flux-load": {
+                    "status": {"status_str": "success", "completed": True},
+                    "outputs": {"8": {"images": [{"filename": "FluxSchnell_00001_.png"}]}},
+                }
+            }
+
+        with mock.patch("common.gpu_mode.comfy_up", return_value=True), mock.patch(
+            "common.gpu_mode.flux_checkpoint_ready", return_value=True
+        ), mock.patch("common.gpu_mode.request_json", side_effect=fake_request), mock.patch(
+            "common.gpu_mode.fetch_comfy_file", return_value=b"\x89PNG"
+        ), mock.patch("common.gpu_mode.strip_png_text", side_effect=lambda raw: raw), mock.patch(
+            "common.gpu_mode.time.sleep"
+        ):
+            raw = generate_image("a fox asleep under maple trees")
+        self.assertEqual(raw, b"\x89PNG")
+        self.assertGreaterEqual(polls["history"], 3)
+
     def test_new_prompt_starts_a_new_turn(self):
         from common.gpu_mode import _read_turn
 

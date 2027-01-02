@@ -86,6 +86,143 @@ class ChatJsStopQueueSteerTests(unittest.TestCase):
         self.assertIn("TabbyCodeTerminal.ensureXterm()", window)
         self.assertIn("Terminal failed to load.", window)
 
+    def test_switching_terminal_tabs_keeps_live_sessions(self):
+        switch = self.src.split("function switchTermSlot(")[1].split("function addTermSlot(")[0]
+        self.assertIn("termClientLive(termClients[next])", switch)
+        self.assertIn("showTermSlot(next)", switch)
+        self.assertNotIn("disposeTermClient()", switch)
+        open_term = self.src.split("function openTerm(")[1].split("function toggleTerm(")[0]
+        self.assertIn("termClientLive(client)", open_term)
+        self.assertNotIn("disposeTermClient()", open_term)
+        connect = self.src.split("function connectTerm(")[1].split("function openTerm(")[0]
+        self.assertIn("termClients[id]", self.src)
+        self.assertIn("shell?slot=", connect)
+        self.assertIn("client.term.open(client.host)", connect)
+
+    def test_closing_last_terminal_closes_the_pane(self):
+        close_slot = self.src.split("function closeTermSlot(")[1].split("function termTheme(")[0]
+        self.assertIn("if (!termSlots.length)", close_slot)
+        self.assertIn("closeTerm()", close_slot)
+        self.assertNotIn("addTermSlot()", close_slot)
+        self.assertNotIn("openTerm()", close_slot)
+        close_term = self.src.split("function closeTerm(")[1].split("function closeTermSlot(")[0]
+        self.assertIn("termPane.hidden = true", close_term)
+        self.assertIn("disposeTermClient()", close_term)
+        self.assertNotIn("openTerm()", close_term)
+        self.assertNotIn("connectTerm(", close_term)
+        paint = self.src.split("function paintTermTabs(")[1].split("function switchTermSlot(")[0]
+        self.assertIn("dataset.termClose", paint)
+        self.assertIn("closeTermSlot(closeBtn.dataset.termClose)", self.src)
+        connect = self.src.split("function connectTerm(")[1].split("function openTerm(")[0]
+        self.assertIn('payload.type === "exit"', connect)
+        self.assertIn("closeTermSlot(slot)", connect)
+
+    def test_terminal_tab_runtime_keeps_sessions_and_closes_last(self):
+        node = __import__("shutil").which("node")
+        if not node:
+            self.skipTest("node is not installed")
+        script = r"""
+const fs = require("fs");
+const src = fs.readFileSync(process.argv[1], "utf8");
+function grab(name, nextName) {
+  const start = src.indexOf("  function " + name + "(");
+  const end = src.indexOf("  function " + nextName + "(", start + 1);
+  if (start < 0 || end < 0) throw new Error("missing " + name);
+  return src.slice(start, end);
+}
+const sandbox = {
+  termSlots: [{ id: "1", label: "1" }, { id: "2", label: "2" }],
+  termSlot: "1",
+  termOpen: true,
+  termWanted: true,
+  termGen: 0,
+  termClients: Object.create(null),
+  disposed: [],
+  connected: [],
+  paneHidden: false,
+  termPane: null,
+  filesTermBtn: { classList: { remove() {}, add() {} } },
+  termNote: { textContent: "" },
+};
+sandbox.termPane = {
+  set hidden(v) { sandbox.paneHidden = v; },
+  get hidden() { return sandbox.paneHidden; },
+};
+const code = `
+let termSlots = sandbox.termSlots;
+let termSlot = sandbox.termSlot;
+let termOpen = sandbox.termOpen;
+let termWanted = sandbox.termWanted;
+let termGen = sandbox.termGen;
+const termClients = sandbox.termClients;
+const termPane = sandbox.termPane;
+const filesTermBtn = sandbox.filesTermBtn;
+const termNote = sandbox.termNote;
+function paintTermTabs() {}
+function disposeTermClient(slotId) {
+  sandbox.disposed.push(slotId || "*");
+  if (!slotId) {
+    Object.keys(termClients).forEach((id) => delete termClients[id]);
+  } else {
+    delete termClients[slotId];
+  }
+  return Promise.resolve();
+}
+function termClientLive(client) {
+  return Boolean(client && client.term && client.socket && client.socket.readyState === 1);
+}
+function showTermSlot(id) { sandbox.termSlot = id; }
+function fitTerm() {}
+function activeWorkspaceId() { return "chat"; }
+function connectTerm(chatId, gen, retries, slot) {
+  sandbox.connected.push(String(slot || termSlot));
+  termClients[String(slot || termSlot)] = { term: { id: "new", focus() {} }, socket: { readyState: 1 } };
+}
+function setTermH() {}
+function openTerm() {
+  termOpen = true;
+  sandbox.termOpen = true;
+  sandbox.paneHidden = false;
+  connectTerm("chat", null, 0, termSlot);
+}
+` + grab("closeTerm", "closeTermSlot") + grab("closeTermSlot", "termTheme")
+  + grab("switchTermSlot", "addTermSlot") + grab("addTermSlot", "collectEditorFindHits") + `
+sandbox.termClients["1"] = { term: { id: "keep-1", focus() {} }, socket: { readyState: 1 } };
+sandbox.termClients["2"] = { term: { id: "keep-2", focus() {} }, socket: { readyState: 1 } };
+termClients["1"] = sandbox.termClients["1"];
+termClients["2"] = sandbox.termClients["2"];
+switchTermSlot("2");
+if (sandbox.disposed.length) throw new Error("switch disposed a live session");
+if (sandbox.connected.length) throw new Error("switch reconnected a live session");
+if (termClients["1"].term.id !== "keep-1" || termClients["2"].term.id !== "keep-2") {
+  throw new Error("switch lost a live session");
+}
+switchTermSlot("1");
+if (termClients["1"].term.id !== "keep-1") throw new Error("returning to tab 1 restarted it");
+closeTermSlot("1");
+if (!termOpen || sandbox.paneHidden) throw new Error("closing one of two terminals closed the pane");
+if (!termClients["2"] || termClients["2"].term.id !== "keep-2") {
+  throw new Error("closing tab 1 dropped the remaining session");
+}
+closeTermSlot("2");
+if (termOpen || !sandbox.paneHidden) throw new Error("closing the last terminal left the pane open");
+if (sandbox.connected.length) throw new Error("closing the last terminal reopened a session");
+process.stdout.write(JSON.stringify({ ok: true, paneHidden: sandbox.paneHidden, termOpen }));
+`;
+require("vm").runInNewContext(code, { sandbox, require, process, console });
+"""
+        proc = __import__("subprocess").run(
+            [node, "-e", script, str(CHAT_JS)],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+        payload = json.loads(proc.stdout)
+        self.assertTrue(payload["ok"])
+        self.assertTrue(payload["paneHidden"])
+        self.assertFalse(payload["termOpen"])
+
     def test_loading_editor_keeps_monaco_mount_host(self):
         start = self.src.index("if (!window.TabbyMonaco)")
         end = self.src.index("Loading editor", start)
@@ -127,7 +264,8 @@ class ChatJsStopQueueSteerTests(unittest.TestCase):
         self.assertIn(".chat-run .think-icon", css)
 
     def test_chat_waits_out_api_restart_then_resends(self):
-        self.assertIn("function tabbyLooksLikeRestart(err, status)", self.src)
+        core = Path(__file__).resolve().parents[1] / "ui" / "static" / "chat-core.js"
+        self.assertIn("function tabbyLooksLikeRestart(err, status)", core.read_text(encoding="utf-8"))
         self.assertIn("async function pauseForRestart(working, activity, note)", self.src)
         self.assertIn("async function retryAfterRestart()", self.src)
         self.assertIn("The API is restarting. This chat will continue when it is ready.", self.src)
@@ -141,7 +279,7 @@ class ChatJsStopQueueSteerTests(unittest.TestCase):
             "if (!stopKind && !streamResume && toolRounds < MAX_AGENT_ROUNDS && !allInspectSkipped)",
             self.src,
         )
-        self.assertIn("Catching up if that reply is still running.", self.src)
+        self.assertIn("The API is back. Continuing from the last saved step.", self.src)
         self.assertIn("if (data && data.down)", self.src)
         self.assertNotIn("Restarting. Chat is paused until the API is ready.", self.src)
 
@@ -1148,6 +1286,228 @@ process.stdout.write(JSON.stringify({
         self.assertEqual(payload["empty"], 0)
         self.assertTrue(payload["rose"])
         self.assertGreater(payload["mid"], 18698)
+
+
+class ChatJsCodeTabLayoutTests(unittest.TestCase):
+    def setUp(self):
+        self.src = CHAT_JS.read_text(encoding="utf-8")
+        self.css = CHAT_CSS.read_text(encoding="utf-8")
+
+    def test_code_tabs_are_square_file_editor_tabs(self):
+        tab = self.css.split(".chat-tab {")[1].split("}")[0]
+        self.assertIn("border-radius: 0;", tab)
+        self.assertNotIn("border-radius: 0.5rem;", tab)
+        self.assertIn('id="chat-code-tabs"', self.src)
+        self.assertIn('id="chat-chat-tabs"', self.src)
+        self.assertIn('id="chat-code-pane"', self.src)
+
+    def test_opening_a_file_does_not_split_chat(self):
+        stage = self.src.split("function stageSplit()")[1].split("function paintChatLogToggle")[0]
+        self.assertIn("const torn = code && chatBeside && hasCodeView;", stage)
+        self.assertIn("else showLog = !hasCodeView;", stage)
+        self.assertNotIn("const fold = code && (showEditor || dockedPreview);", stage)
+        self.assertIn("let chatBeside = false;", self.src)
+        open_file = self.src.split("function openFileTab(path, opts)")[1].split("function openHistoryTab")[0]
+        self.assertNotIn("chatBeside = true", open_file)
+
+    def test_split_only_when_a_tab_is_dragged_out(self):
+        self.assertIn("function splitStageFromTab(path)", self.src)
+        self.assertIn("function joinStageTabs()", self.src)
+        self.assertIn("STAGE_TAB_DRAG", self.src)
+        drop = self.src.split("stageMain.addEventListener(\"drop\"")[1].split("if (breadcrumbEl)")[0]
+        self.assertIn("if (!chatBeside) splitStageFromTab(path);", drop)
+        paint = self.src.split("function paintTabs()")[1].split("function paintBreadcrumb")[0]
+        self.assertIn("const fileFrag = torn ? codeFrag : chatFrag;", paint)
+        self.assertIn("if (codeTabsBar) codeTabsBar.replaceChildren(codeFrag);", paint)
+
+    def test_code_filename_row_has_a_close_button(self):
+        crumb = self.src.split("function paintBreadcrumb()")[1].split("function paintEditorHead")[0]
+        self.assertIn('closeBtn.dataset.fileClose = tab.path;', crumb)
+        self.assertIn('closeBtn.setAttribute("aria-label", "Close file");', crumb)
+        self.assertIn("data-file-close", self.src)
+        self.assertIn('data-edit="close"', self.src)
+        self.assertIn("data-split-close", self.src)
+        self.assertIn(".chat-file-close", self.css)
+
+    def test_stage_split_runtime_keeps_chat_and_file_in_one_group(self):
+        node = __import__("shutil").which("node")
+        if not node:
+            self.skipTest("node is not installed")
+        script = r"""
+const fs = require("fs");
+const src = fs.readFileSync(process.argv[1], "utf8");
+const start = src.indexOf("  function stageSplit()");
+const end = src.indexOf("  function paintChatLogToggle", start + 1);
+if (start < 0 || end < 0) throw new Error("missing stageSplit");
+const sandbox = {
+  activeMode: () => "code",
+  activeTabRow: () => sandbox.tab,
+  isPreviewTab: (tab) => Boolean(tab && tab.kind === "preview"),
+  previewOpen: false,
+  chatBeside: false,
+  chatOpen: true,
+  activeTab: "about.php",
+  tab: { path: "about.php" },
+};
+const fn = new Function("sandbox", `
+  const activeMode = sandbox.activeMode;
+  const activeTabRow = sandbox.activeTabRow;
+  const isPreviewTab = sandbox.isPreviewTab;
+  let previewOpen = sandbox.previewOpen;
+  let chatBeside = sandbox.chatBeside;
+  let chatOpen = sandbox.chatOpen;
+  let activeTab = sandbox.activeTab;
+  ${src.slice(start, end)}
+  return stageSplit();
+`);
+const grouped = fn(sandbox);
+if (grouped.torn) throw new Error("opening a file split the view");
+if (grouped.showLog) throw new Error("chat stayed beside the file");
+if (!grouped.showEditor) throw new Error("file editor did not open");
+sandbox.chatBeside = true;
+const split = fn(sandbox);
+if (!split.torn) throw new Error("drag split did not open");
+if (!split.showLog || !split.showEditor) throw new Error("split lost chat or editor");
+sandbox.chatBeside = false;
+sandbox.activeTab = "";
+sandbox.tab = null;
+const chat = fn(sandbox);
+if (!chat.showLog || chat.showEditor) throw new Error("chat tab did not restore the transcript");
+process.stdout.write("ok");
+"""
+        proc = __import__("subprocess").run(
+            [node, "-e", script, str(CHAT_JS)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.stdout, "ok")
+
+
+class ChatJsPrefillProgressTests(unittest.TestCase):
+    def setUp(self):
+        self.src = CHAT_JS.read_text(encoding="utf-8")
+        self.css = CHAT_CSS.read_text(encoding="utf-8")
+        core = Path(__file__).resolve().parents[1] / "ui" / "static" / "chat-core.js"
+        self.core = core.read_text(encoding="utf-8")
+
+    def test_prefill_progress_paints_on_the_live_reply(self):
+        self.assertIn("function formatPrefillProgress(progress)", self.src)
+        self.assertIn("function canShowPrefillLabel(current)", self.src)
+        self.assertIn("setPrefillProgress(progress)", self.src)
+        self.assertIn("working.setPrefillProgress(event.prompt_progress)", self.src)
+        self.assertIn("Reading prompt ${processed.toLocaleString()} / ${total.toLocaleString()}", self.src)
+        self.assertIn(".think-prefill", self.css)
+        self.assertIn("/^(Thinking|Reading prompt)\\b/i.test(label)", self.core)
+
+    def test_format_prefill_progress_runtime(self):
+        node = __import__("shutil").which("node")
+        if not node:
+            self.skipTest("node is not installed")
+        script = r"""
+const fs = require("fs");
+const src = fs.readFileSync(process.argv[1], "utf8");
+const start = src.indexOf("  function formatPrefillProgress(progress)");
+const end = src.indexOf("  function noteLiveCompletion", start + 1);
+if (start < 0 || end < 0) throw new Error("missing formatPrefillProgress");
+const fn = new Function(`${src.slice(start, end)}; return { formatPrefillProgress, canShowPrefillLabel };`);
+const api = fn();
+const line = api.formatPrefillProgress({ total: 38100, processed: 14860, cache: 0, time_ms: 1192000 });
+if (!/^Reading prompt /.test(line)) throw new Error(line);
+if (!line.includes("39%")) throw new Error(line);
+if (!line.includes("tok/s")) throw new Error(line);
+if (api.formatPrefillProgress({ total: 0, processed: 10 })) throw new Error("empty total should hide");
+if (!api.canShowPrefillLabel("Thinking")) throw new Error("Thinking should yield");
+if (!api.canShowPrefillLabel("Building")) throw new Error("Building should yield");
+if (api.canShowPrefillLabel("Queued")) throw new Error("Queued should stay");
+if (api.canShowPrefillLabel("Rendering image 1 of 3")) throw new Error("render should stay");
+process.stdout.write(line);
+"""
+        proc = __import__("subprocess").run(
+            [node, "-e", script, str(CHAT_JS)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        self.assertTrue(proc.stdout.startswith("Reading prompt "))
+        self.assertIn("39%", proc.stdout)
+
+
+class ChatJsCodeTurnResumeTests(unittest.TestCase):
+    def setUp(self):
+        self.src = CHAT_JS.read_text(encoding="utf-8")
+
+    def test_code_restart_continues_from_saved_tool_step(self):
+        self.assertIn("function pendingCodeToolState(list)", self.src)
+        self.assertIn("function codeTurnCanContinue(chat)", self.src)
+        self.assertIn("function markCodeTurnActive(chat, agent)", self.src)
+        self.assertIn("continueTurn: true", self.src)
+        self.assertIn("await persist({ flush: true });", self.src)
+        send = self.src.split("async function send(text, opts)", 1)[1].split(
+            "async function runLoop(", 1
+        )[0]
+        self.assertIn("if (sendAgent) markCodeTurnActive(targetChat, sendAgent);", send)
+        self.assertIn("pendingCodeToolState(liveMessages(chatId))", send)
+        self.assertIn("The API is back. Continuing from the last saved step.", send)
+        self.assertIn("clearCodeTurnActive(chatId);", send)
+        resume = self.src.split("async function resumeLiveFlight()", 1)[1].split(
+            "// ---- Mount code modules ----", 1
+        )[0]
+        self.assertIn("const resumeChat = codeTurnResumeChat();", resume)
+        self.assertIn("continueTurn: true", resume)
+        self.assertNotIn("Catching up if that reply is still running.", send)
+
+    def test_pending_tool_checkpoint_runtime(self):
+        node = __import__("shutil").which("node")
+        if not node:
+            self.skipTest("node is not installed")
+        helpers = (
+            "function assistantHasToolCalls"
+            + self.src.split("function assistantHasToolCalls", 1)[1].split(
+                "\n  function awaitsAnswer", 1
+            )[0]
+            + "\nfunction pendingCodeToolState"
+            + self.src.split("function pendingCodeToolState", 1)[1].split(
+                "\n  function savedCodeToolRounds", 1
+            )[0]
+            + "\nfunction savedCodeToolRounds"
+            + self.src.split("function savedCodeToolRounds", 1)[1].split(
+                "\n  function codeTurnCanContinue", 1
+            )[0]
+        )
+        script = helpers + r"""
+const pending = pendingCodeToolState([
+  { role: "user", content: "write the page" },
+  { role: "assistant", content: "", tool_calls: [
+    { id: "c1", function: { name: "Write", arguments: "{\"path\":\"index.html\"}" } },
+    { id: "c2", function: { name: "Write", arguments: "{\"path\":\"styles.css\"}" } },
+  ] },
+  { role: "tool", tool_call_id: "c1", name: "Write", content: "Wrote index.html" },
+]);
+const done = pendingCodeToolState([
+  { role: "user", content: "write the page" },
+  { role: "assistant", content: "Done." },
+]);
+process.stdout.write(JSON.stringify({
+  remaining: (pending && pending.remaining || []).map((call) => call.id),
+  rounds: savedCodeToolRounds([
+    { role: "assistant", tool_calls: [{ id: "c1" }] },
+    { role: "tool", tool_call_id: "c1" },
+    { role: "assistant", content: "Done." },
+  ]),
+  finished: done,
+}));
+"""
+        proc = __import__("subprocess").run(
+            [node, "-e", script],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["remaining"], ["c2"])
+        self.assertEqual(payload["rounds"], 1)
+        self.assertIsNone(payload["finished"])
 
 
 if __name__ == "__main__":

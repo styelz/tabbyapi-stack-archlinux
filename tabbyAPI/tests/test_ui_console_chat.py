@@ -590,3 +590,26 @@ class ConsoleChatNotReadyTests(unittest.IsolatedAsyncioTestCase):
             result = await run_console_chat(request, self._body())
         text = result.choices[0].message.content
         self.assertIn("not loaded", text.lower())
+
+
+class ConsoleResumeAfterRestartTests(unittest.IsolatedAsyncioTestCase):
+    async def test_resume_without_a_live_flight_ends_the_stream(self):
+        from ui.chat import run_console_chat
+        from ui.flight import reset_for_tests
+
+        reset_for_tests()
+        request = mock.Mock()
+        result = await run_console_chat(
+            request,
+            {"resume": True, "conversation_id": "t1", "stream": True},
+            username="u",
+        )
+        chunks = []
+        async for item in result.body_iterator:
+            if isinstance(item, (bytes, bytearray)):
+                chunks.append(bytes(item))
+            else:
+                chunks.append(str(item).encode("utf-8"))
+        blob = b"".join(chunks)
+        self.assertIn(b"[DONE]", blob)
+        reset_for_tests()

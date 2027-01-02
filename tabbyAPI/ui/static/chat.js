@@ -83,6 +83,7 @@ function mountChat(root) {
           <div class="chat-tabs" id="chat-tabs" role="tablist" aria-label="Open files" hidden></div>
           <div class="chat-stage-main" id="chat-stage-main">
           <div class="chat-log-wrap" id="chat-log-wrap">
+            <div class="chat-tabs chat-chat-tabs" id="chat-chat-tabs" role="tablist" aria-label="Chat" hidden></div>
             <div class="chat-log-bar" id="chat-log-bar" hidden>
               <span>Chat</span>
               <span class="spacer"></span>
@@ -108,6 +109,9 @@ function mountChat(root) {
             <div class="chat-log" id="chat-log"></div>
             <button class="btn chat-jump" type="button" id="chat-jump" hidden>Return to bottom</button>
           </div>
+          <div class="chat-code-pane" id="chat-code-pane">
+          <div class="chat-tabs chat-code-tabs" id="chat-code-tabs" role="tablist" aria-label="Open files" hidden></div>
+          <div class="chat-code-pane-main">
           <div class="chat-editor-col" id="chat-editor-col" hidden>
             <div class="editor-breadcrumb" id="editor-breadcrumb"></div>
             <div class="chat-find" id="editor-find" hidden>
@@ -151,6 +155,8 @@ function mountChat(root) {
             </div>
             <div class="chat-preview-frames" id="chat-preview-frames"></div>
           </section>
+          </div>
+          </div>
           </div>
           </div>
           <section class="chat-term" id="chat-term" hidden>
@@ -447,10 +453,13 @@ function mountChat(root) {
   const filesChangesToggle = root.querySelector("#chat-files-changes-toggle");
   const filesChangesPane = root.querySelector("#chat-files-changes");
   const tabsBar = root.querySelector("#chat-tabs");
+  const codeTabsBar = root.querySelector("#chat-code-tabs");
+  const chatTabsBar = root.querySelector("#chat-chat-tabs");
   const logWrap = root.querySelector("#chat-log-wrap");
   const editorPane = root.querySelector("#chat-editor");
   const editorSplitPane = root.querySelector("#chat-editor-split");
   const editorCol = root.querySelector("#chat-editor-col");
+  const codePane = root.querySelector("#chat-code-pane");
   const breadcrumbEl = root.querySelector("#editor-breadcrumb");
   const followupsEl = root.querySelector("#chat-followups");
   const projectFindBar = root.querySelector("#project-find");
@@ -594,9 +603,11 @@ function mountChat(root) {
   let termSocket = null;
   let termTerm = null;
   let termFit = null;
+  const termClients = Object.create(null);
   let draftsTimer = 0;
   let draftsChat = "";
   const TREE_DRAG = "application/x-tabby-path";
+  const STAGE_TAB_DRAG = "application/x-tabby-stage-tab";
   const menu = root.querySelector("#slash-menu");
   const historyMenu = root.querySelector("#history-menu");
   const titleEl = root.querySelector("#chat-title");
@@ -786,6 +797,8 @@ function mountChat(root) {
   // there no matter what the desktop preference says.
   let filesOpen = narrowChat.matches ? false : readFilesOpen();
   let chatOpen = readChatOpen();
+  // Chat sits beside a file only after a tab is dragged out of the group.
+  let chatBeside = false;
   let historyOpen = readHistoryOpen();
   let changesOpen = readChangesOpen();
   let gitOpen = readGitOpen();
@@ -1267,6 +1280,29 @@ function mountChat(root) {
     paintLiveContext();
   }
 
+  function formatPrefillProgress(progress) {
+    if (!progress || typeof progress !== "object") return "";
+    const total = Math.max(0, Math.round(Number(progress.total) || 0));
+    if (!total) return "";
+    const processed = Math.max(0, Math.round(Number(progress.processed) || 0));
+    const pct = Math.max(0, Math.min(100, Math.round((processed / total) * 100)));
+    const timeMs = Number(progress.time_ms);
+    let rate = "";
+    if (Number.isFinite(timeMs) && timeMs > 0 && processed > 0) {
+      const tps = processed / (timeMs / 1000);
+      if (Number.isFinite(tps) && tps > 0) {
+        rate = ` · ${tps < 10 ? tps.toFixed(1) : Math.round(tps)} tok/s`;
+      }
+    }
+    return `Reading prompt ${processed.toLocaleString()} / ${total.toLocaleString()} (${pct}%)${rate}`;
+  }
+
+  function canShowPrefillLabel(current) {
+    const text = String(current || "").trim();
+    if (!text) return true;
+    return /^(Thinking|Building|Continuing|Summarizing|Planning|Reading project|Reading prompt)\b/i.test(text);
+  }
+
   function noteLiveCompletion(raw, absolute) {
     if (!liveContext) return;
     const n = Number(raw);
@@ -1383,6 +1419,86 @@ function mountChat(root) {
     return false;
   }
 
+  function normalizeTurnActive(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    const agent = normalizeAgent(raw.agent) || "agent";
+    return { agent, startedAt: Number(raw.startedAt) || 0 };
+  }
+
+  function pendingCodeToolState(list) {
+    const messages = Array.isArray(list) ? list : [];
+    let assistantIndex = -1;
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const item = messages[i];
+      if (!item) continue;
+      if (item.role === "tool") continue;
+      if (item.role === "assistant" && assistantHasToolCalls(item)) {
+        assistantIndex = i;
+        break;
+      }
+      break;
+    }
+    if (assistantIndex < 0) return null;
+    const assistant = messages[assistantIndex];
+    const done = new Set();
+    for (let i = assistantIndex + 1; i < messages.length; i += 1) {
+      const item = messages[i];
+      if (!item || item.role !== "tool") break;
+      if (item.tool_call_id) done.add(String(item.tool_call_id));
+    }
+    const calls = Array.isArray(assistant.tool_calls) ? assistant.tool_calls : [];
+    const remaining = calls.filter((call) => {
+      const id = String((call && call.id) || "");
+      return id && !done.has(id);
+    });
+    return { assistant, remaining, done };
+  }
+
+  function savedCodeToolRounds(list) {
+    return (Array.isArray(list) ? list : []).filter(
+      (item) => item && item.role === "assistant" && assistantHasToolCalls(item)
+    ).length;
+  }
+
+  function codeTurnCanContinue(chat) {
+    if (!chat || chatMode(chat) !== "code" || isWorkspaceRoot(chat)) return false;
+    if (!normalizeTurnActive(chat.turnActive)) return false;
+    if (awaitsAnswer(chat)) return true;
+    const pending = pendingCodeToolState(chat.messages);
+    return Boolean(pending && pending.remaining.length);
+  }
+
+  function markCodeTurnActive(chat, agent) {
+    if (!chat || chatMode(chat) !== "code" || isWorkspaceRoot(chat)) return;
+    chat.turnActive = {
+      agent: normalizeAgent(agent) || "agent",
+      startedAt: Date.now(),
+    };
+  }
+
+  function clearCodeTurnActive(chatId) {
+    const chat = store.chats.find((item) => item.id === chatId);
+    if (chat && chat.turnActive) delete chat.turnActive;
+  }
+
+  function codeTurnResumeChat() {
+    store.chats.forEach((chat) => {
+      if (chat && chat.turnActive && !codeTurnCanContinue(chat)) delete chat.turnActive;
+    });
+    const candidates = store.chats.filter((chat) => codeTurnCanContinue(chat));
+    if (!candidates.length) return null;
+    const active = candidates.find((chat) => chat.id === store.activeId);
+    if (active) return active;
+    const remembered = candidates.find((chat) => chat.id === (store.lastByMode && store.lastByMode.code));
+    if (remembered) return remembered;
+    return candidates.slice().sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))[0];
+  }
+
+  function remainingToolCalls(pending) {
+    if (!pending || !Array.isArray(pending.remaining)) return [];
+    return pending.remaining.map((call) => Object.assign({}, call));
+  }
+
   // Clone-on-reload leftovers share a title and timestamp. This is not
   // "one folder per title" — distinct projects with the same name stay.
   function collapseDuplicateWorkspaces(chats, activeId, lastByMode) {
@@ -1472,6 +1588,8 @@ function mountChat(root) {
       if (row.mode === "code") {
         const parent = String(item.parentId || "").trim();
         if (parent && parent !== id) row.parentId = parent;
+        const turnActive = parent ? normalizeTurnActive(item.turnActive) : null;
+        if (turnActive) row.turnActive = turnActive;
       }
     });
     const roots = new Set(
@@ -1503,6 +1621,10 @@ function mountChat(root) {
       lifted.messages = cloneMessages(root.messages);
       lifted.title = titleFromMessages(lifted.messages, lifted);
       lifted.updatedAt = root.updatedAt || Date.now();
+      if (root.turnActive) {
+        lifted.turnActive = normalizeTurnActive(root.turnActive);
+        delete root.turnActive;
+      }
       root.messages = [{ ...SYSTEM }];
       chats.unshift(lifted);
       if (activeId === root.id) activeId = lifted.id;
@@ -1955,7 +2077,7 @@ function mountChat(root) {
     const chatPaneBtn = moreMenu && moreMenu.querySelector('[data-more="chatpane"]');
     if (chatPaneBtn) {
       const split = stageSplit();
-      const can = split.fold || split.previewAsTab;
+      const can = split.fold || split.previewAsTab || (split.code && split.hasCodeView);
       chatPaneBtn.hidden = !can;
       if (can) chatPaneBtn.textContent = split.showLog ? "Hide chat" : "Show chat";
     }
@@ -2070,17 +2192,25 @@ function mountChat(root) {
     const tab = activeTabRow();
     const code = activeMode() === "code";
     const previewAsTab = previewOpen && isPreviewTab(tab);
-    const showEditor = Boolean(tab) && !previewAsTab;
+    const viewingFile = Boolean(tab) && !previewAsTab;
+    const showEditorWhenOpen = Boolean(tab) && !previewAsTab;
     const dockedPreview = previewOpen && !previewAsTab;
-    const fold = code && (showEditor || dockedPreview);
-    const showLog = !previewAsTab && (!fold || chatOpen);
-    return { tab, code, previewAsTab, showEditor, dockedPreview, fold, showLog };
+    const hasCodeView = viewingFile || dockedPreview || previewAsTab;
+    // Opening a file stays in the tab group. Split only after a tab is dragged out.
+    const torn = code && chatBeside && hasCodeView;
+    const fold = torn;
+    const showEditor = showEditorWhenOpen && (torn || Boolean(activeTab));
+    let showLog;
+    if (!code) showLog = true;
+    else if (torn) showLog = chatOpen && !previewAsTab;
+    else showLog = !hasCodeView;
+    return { tab, code, previewAsTab, showEditor, dockedPreview, fold, showLog, torn, hasCodeView };
   }
 
   function paintChatLogToggle() {
     if (!chatLogToggle) return;
     const split = stageSplit();
-    const can = split.fold || split.previewAsTab;
+    const can = split.fold || split.previewAsTab || (split.code && split.hasCodeView);
     chatLogToggle.hidden = !can;
     if (!can) return;
     const open = split.showLog;
@@ -2107,13 +2237,47 @@ function mountChat(root) {
 
   function showChatBeside() {
     const wasPreviewTab = previewOpen && isPreviewTab(activeTabRow());
-    if (!chatOpen) setChatOpen(true);
-    if (wasPreviewTab) activateTab("");
+    if (chatBeside) {
+      if (!chatOpen) setChatOpen(true);
+      if (wasPreviewTab) activateTab("");
+      return;
+    }
+    if (wasPreviewTab || activeTab) activateTab("");
   }
 
   function revealChatBesideFile() {
     const split = stageSplit();
-    if (split.fold && !chatOpen) setChatOpen(true);
+    if (split.torn) {
+      if (!chatOpen) setChatOpen(true);
+      return;
+    }
+    if (activeTab) activateTab("");
+  }
+
+  function splitStageFromTab(path) {
+    if (activeMode() !== "code") return;
+    const codeTab = path
+      ? findTab(path)
+      : [...openTabs].reverse().find((item) => item && item.path);
+    if (!codeTab && !openTabs.length) return;
+    chatBeside = true;
+    chatOpen = true;
+    if (path) {
+      if (activeTab !== path) {
+        activateTab(path);
+        return;
+      }
+    } else if (!activeTab && codeTab) {
+      activateTab(codeTab.path);
+      return;
+    }
+    paintTabsAndFiles();
+  }
+
+  function joinStageTabs() {
+    if (!chatBeside) return;
+    chatBeside = false;
+    paintTabsAndFiles();
   }
 
   function setChatMode(mode) {
@@ -4122,7 +4286,10 @@ function mountChat(root) {
     const view = tabView(tab) === "diff" ? "ready" : tabView(tab);
     editorSplitPane.innerHTML =
       '<div class="chat-editor-head">' +
-      `<strong>${TabbyUI.escapeHtml(tab.path)}</strong></div>` +
+      `<strong>${TabbyUI.escapeHtml(tab.path)}</strong>` +
+      '<span class="spacer"></span>' +
+      '<button type="button" class="btn ghost chat-icon chat-file-close" data-split-close aria-label="Close file" title="Close file">×</button>' +
+      "</div>" +
       editorBodyHtml(tab, view);
     fillHexDump(editorSplitPane, tab);
     const host = editorSplitPane.querySelector(".code-monaco");
@@ -5080,43 +5247,71 @@ function mountChat(root) {
     tab.caret = [box.selectionStart, box.selectionEnd];
   }
 
+  function makeStageTab(opts) {
+    const item = document.createElement("div");
+    item.className = "chat-tab" + (opts.active ? " is-active" : "") + (opts.dirty ? " is-dirty" : "") + (opts.collapsed ? " is-collapsed" : "");
+    item.dataset.tab = opts.path;
+    item.draggable = true;
+    item.innerHTML = opts.html;
+    return item;
+  }
+
   function paintTabs() {
     if (!tabsBar) return;
-    const show = activeMode() === "code" && openTabs.length > 0;
-    tabsBar.hidden = !show;
-    if (!show) return;
-    const frag = document.createDocumentFragment();
-    const chatTab = document.createElement("div");
     const split = stageSplit();
+    const show = activeMode() === "code" && openTabs.length > 0;
+    const torn = Boolean(split.torn);
+    tabsBar.hidden = !show || torn;
+    if (codeTabsBar) codeTabsBar.hidden = !show || !torn;
+    if (chatTabsBar) chatTabsBar.hidden = !show || !torn || !split.showLog;
+    if (!show) {
+      tabsBar.replaceChildren();
+      if (codeTabsBar) codeTabsBar.replaceChildren();
+      if (chatTabsBar) chatTabsBar.replaceChildren();
+      return;
+    }
+    const chatFrag = document.createDocumentFragment();
+    const codeFrag = document.createDocumentFragment();
     const collapsed = (split.fold && !chatOpen) || split.previewAsTab;
-    chatTab.className = "chat-tab" + (activeTab ? "" : " is-active") + (collapsed ? " is-collapsed" : "");
-    chatTab.dataset.tab = "";
+    const chatActive = torn ? Boolean(split.showLog) : !activeTab;
     const canFocus = split.fold && chatOpen && Boolean(activeTab);
-    const chatTitle = collapsed ? "Show chat" : canFocus ? "Show chat on its own" : "Chat";
+    const chatTitle = collapsed ? "Show chat" : canFocus ? "Show chat beside the file" : "Chat";
     const hideBtn = split.fold && chatOpen
       ? '<button type="button" class="chat-tab-close is-keep" data-chat-hide aria-label="Hide chat" title="Hide chat">×</button>'
       : "";
-    chatTab.innerHTML =
-      `<button type="button" class="chat-tab-open" title="${chatTitle}">Chat</button>` + hideBtn;
-    frag.appendChild(chatTab);
-    const paintOne = (tab) => {
+    chatFrag.appendChild(makeStageTab({
+      path: "",
+      active: chatActive,
+      collapsed,
+      html: `<button type="button" class="chat-tab-open" title="${chatTitle}">Chat</button>` + hideBtn,
+    }));
+    const paintOne = (tab, frag) => {
       const name = TabbyUI.escapeHtml(tabLabel(tab));
-      const item = document.createElement("div");
-      item.className =
-        "chat-tab" + (tab.path === activeTab ? " is-active" : "") + (tab.dirty ? " is-dirty" : "");
-      item.dataset.tab = tab.path;
       const title = isPreviewTab(tab) ? "Preview" : TabbyUI.escapeHtml(tab.path);
-      item.innerHTML =
-        `<button type="button" class="chat-tab-open" title="${title}">${name}</button>` +
-        `<button type="button" class="chat-tab-close" data-tab-close aria-label="Close ${name}">×</button>`;
-      frag.appendChild(item);
+      frag.appendChild(makeStageTab({
+        path: tab.path,
+        active: tab.path === activeTab,
+        dirty: Boolean(tab.dirty),
+        html:
+          `<button type="button" class="chat-tab-open" title="${title}">${name}</button>` +
+          `<button type="button" class="chat-tab-close" data-tab-close aria-label="Close ${name}">×</button>`,
+      }));
     };
+    const fileFrag = torn ? codeFrag : chatFrag;
     openTabs.forEach((tab) => {
-      if (!isPreviewTab(tab)) paintOne(tab);
+      if (!isPreviewTab(tab)) paintOne(tab, fileFrag);
     });
     const preview = findTab(PREVIEW_TAB);
-    if (preview) paintOne(preview);
-    tabsBar.replaceChildren(frag);
+    if (preview) paintOne(preview, fileFrag);
+    if (torn) {
+      tabsBar.replaceChildren();
+      if (chatTabsBar) chatTabsBar.replaceChildren(chatFrag);
+      if (codeTabsBar) codeTabsBar.replaceChildren(codeFrag);
+    } else {
+      tabsBar.replaceChildren(chatFrag);
+      if (chatTabsBar) chatTabsBar.replaceChildren();
+      if (codeTabsBar) codeTabsBar.replaceChildren();
+    }
   }
 
   function paintBreadcrumb() {
@@ -5157,6 +5352,17 @@ function mountChat(root) {
       }
       frag.appendChild(span);
     });
+    const spacer = document.createElement("span");
+    spacer.className = "spacer";
+    frag.appendChild(spacer);
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "btn ghost chat-icon chat-file-close";
+    closeBtn.dataset.fileClose = tab.path;
+    closeBtn.setAttribute("aria-label", "Close file");
+    closeBtn.title = "Close file";
+    closeBtn.textContent = "×";
+    frag.appendChild(closeBtn);
     breadcrumbEl.replaceChildren(frag);
   }
 
@@ -5322,6 +5528,9 @@ function mountChat(root) {
         ? ""
         : '<button type="button" class="btn ghost chat-icon" data-edit="download" aria-label="Download file" title="Download">↓</button>') +
       tools +
+      (tab.path && !isPreviewTab(tab) && !isHistoryTab(tab)
+        ? ""
+        : '<button type="button" class="btn ghost chat-icon chat-file-close" data-edit="close" aria-label="Close file" title="Close file">×</button>') +
       "</div>" +
       (view === "image" && tab.punching
         ? '<div class="chat-punch-bar">' +
@@ -5675,17 +5884,20 @@ function mountChat(root) {
     const { code, previewAsTab, showEditor, showLog } = split;
     const logWasHidden = Boolean(logWrap && logWrap.hidden);
     shell.classList.toggle("is-chat-focus", !code && showLog);
-    shell.classList.toggle("is-code-context", code && showEditor);
+    shell.classList.toggle("is-code-context", Boolean(split.torn) && showLog && (showEditor || split.dockedPreview));
+    shell.classList.toggle("is-stage-split", Boolean(split.torn));
     shell.classList.toggle("is-chat-folded", split.fold && !chatOpen);
     if (!logWasHidden && !showLog) logScroll = log.scrollTop;
     if (logWrap) logWrap.hidden = !showLog;
-    if (chatLogBar) chatLogBar.hidden = !(split.fold && showLog);
+    if (chatLogBar) chatLogBar.hidden = true;
     if (editorCol) editorCol.hidden = !showEditor;
     if (editorPane) editorPane.hidden = !showEditor;
+    const showPreview = previewOpen && (previewAsTab || showEditor || Boolean(split.torn));
     if (previewPane) {
-      previewPane.hidden = !previewOpen;
+      previewPane.hidden = !showPreview;
       previewPane.classList.toggle("is-tab", previewAsTab);
     }
+    if (codePane) codePane.hidden = !(code && (showEditor || showPreview));
     paintPreviewDock();
     paintChatLogToggle();
     const logChanged = logWasHidden === showLog;
@@ -6023,6 +6235,7 @@ function mountChat(root) {
       filesSelected = isPreviewPath(activeTab) ? filesSelected : selectedPathFromTab(activeTab);
       if (editorPane) editorPane.dataset.key = "";
     }
+    if (!openTabs.length) chatBeside = false;
     paintTabsAndFiles();
   }
 
@@ -6031,6 +6244,7 @@ function mountChat(root) {
     activeTab = "";
     if (editorPane) editorPane.dataset.key = "";
     previewOpen = false;
+    chatBeside = false;
     if (previewPane) {
       previewPane.hidden = true;
       previewPane.classList.remove("is-tab", "is-md");
@@ -7968,7 +8182,15 @@ function mountChat(root) {
     return href.href;
   }
 
+  function syncActiveTermGlobals() {
+    const client = termClients[termSlot];
+    termTerm = client && client.term ? client.term : null;
+    termFit = client && client.fit ? client.fit : null;
+    termSocket = client && client.socket ? client.socket : null;
+  }
+
   function fitTerm() {
+    syncActiveTermGlobals();
     if (termFit && termTerm) {
       try {
         termFit.fit();
@@ -8002,9 +8224,13 @@ function mountChat(root) {
     });
   }
 
-  function disposeTermClient() {
-    const socket = termSocket;
-    termSocket = null;
+  function disposeOneTermClient(slotId) {
+    const id = String(slotId || "");
+    const client = termClients[id];
+    if (!client) return Promise.resolve();
+    delete termClients[id];
+    const socket = client.socket;
+    client.socket = null;
     if (socket) {
       socket.onopen = null;
       socket.onmessage = null;
@@ -8012,17 +8238,28 @@ function mountChat(root) {
       socket.onerror = null;
     }
     const wait = waitSocketClosed(socket);
-    if (termTerm) {
+    if (client.term) {
       try {
-        termTerm.dispose();
+        client.term.dispose();
       } catch {
         /* ignore */
       }
-      termTerm = null;
-      termFit = null;
+      client.term = null;
+      client.fit = null;
     }
-    if (termHost) termHost.replaceChildren();
+    if (client.host) client.host.remove();
+    if (termSlot === id) syncActiveTermGlobals();
     return wait;
+  }
+
+  function disposeTermClient(slotId) {
+    if (slotId) return disposeOneTermClient(slotId);
+    const waits = Object.keys(termClients).map((id) => disposeOneTermClient(id));
+    if (termHost) termHost.replaceChildren();
+    termTerm = null;
+    termFit = null;
+    termSocket = null;
+    return Promise.all(waits).then(() => {});
   }
 
   function closeTerm() {
@@ -8032,7 +8269,28 @@ function mountChat(root) {
     if (termPane) termPane.hidden = true;
     if (filesTermBtn) filesTermBtn.classList.remove("is-on");
     disposeTermClient();
+    termSlots = [{ id: "1", label: "1" }];
+    termSlot = "1";
     if (termNote) termNote.textContent = "";
+    paintTermTabs();
+  }
+
+  function closeTermSlot(id) {
+    const slotId = String(id || termSlot || "1");
+    const at = termSlots.findIndex((slot) => slot.id === slotId);
+    if (at < 0) return;
+    disposeTermClient(slotId);
+    termSlots.splice(at, 1);
+    if (!termSlots.length) {
+      closeTerm();
+      return;
+    }
+    if (termSlot === slotId) {
+      const next = termSlots[at] || termSlots[at - 1];
+      switchTermSlot(next.id);
+      return;
+    }
+    paintTermTabs();
   }
 
   function termTheme() {
@@ -8046,7 +8304,10 @@ function mountChat(root) {
   }
 
   document.addEventListener("tabby-theme-change", () => {
-    if (termTerm) termTerm.options.theme = termTheme();
+    const theme = termTheme();
+    Object.keys(termClients).forEach((id) => {
+      if (termClients[id] && termClients[id].term) termClients[id].term.options.theme = theme;
+    });
   });
 
   function termFontSize() {
@@ -8054,85 +8315,167 @@ function mountChat(root) {
     return Math.max(8, Math.round(12 * z));
   }
 
-  function connectTerm(chatId, gen, retries) {
-    if (termGen !== gen || !termWanted || !chatId) return;
+  function ensureTermClient(slotId) {
+    const id = String(slotId || "1");
+    let client = termClients[id];
+    if (client && client.host && client.host.isConnected) return client;
+    const host = document.createElement("div");
+    host.className = "chat-term-slot";
+    host.dataset.termSlot = id;
+    host.hidden = id !== termSlot;
+    if (termHost) termHost.appendChild(host);
+    client = client || {
+      id: id,
+      term: null,
+      fit: null,
+      socket: null,
+      host: host,
+      gen: 0,
+      fatal: false,
+      ended: false,
+    };
+    client.host = host;
+    termClients[id] = client;
+    return client;
+  }
+
+  function showTermSlot(slotId) {
+    const id = String(slotId || "1");
+    Object.keys(termClients).forEach((key) => {
+      const client = termClients[key];
+      if (client && client.host) client.host.hidden = key !== id;
+    });
+    syncActiveTermGlobals();
+  }
+
+  function termClientLive(client) {
+    return Boolean(
+      client &&
+      client.term &&
+      client.socket &&
+      (client.socket.readyState === 0 || client.socket.readyState === 1)
+    );
+  }
+
+  function connectTerm(chatId, gen, retries, slotId) {
+    const slot = String(slotId || termSlot || "1");
+    if (!termWanted || !chatId) return;
     if (typeof window.Terminal !== "function") {
       if (termNote) termNote.textContent = "Loading terminal…";
       TabbyCodeTerminal.ensureXterm().then(function () {
-        if (termGen !== gen || !termWanted) return;
-        connectTerm(chatId, gen, retries);
+        if (!termWanted) return;
+        connectTerm(chatId, gen, retries, slot);
       }).catch(function () {
-        if (termGen !== gen) return;
         if (termNote) termNote.textContent = "Terminal failed to load.";
       });
       return;
     }
-    if (termNote) termNote.textContent = retries ? "Reconnecting…" : "";
-    termTerm = new window.Terminal({
+    const client = ensureTermClient(slot);
+    if (gen != null && client.gen !== gen) return;
+    if (termClientLive(client) && !retries) {
+      if (slot === termSlot) {
+        showTermSlot(slot);
+        fitTerm();
+        if (client.term) client.term.focus();
+      }
+      return;
+    }
+    const myGen = ++client.gen;
+    if (termNote && slot === termSlot) termNote.textContent = retries ? "Reconnecting…" : "";
+    client.fatal = false;
+    client.ended = false;
+    if (client.term) {
+      try {
+        client.term.dispose();
+      } catch {
+        /* ignore */
+      }
+      client.term = null;
+      client.fit = null;
+    }
+    if (client.host) client.host.replaceChildren();
+    client.term = new window.Terminal({
       cursorBlink: true,
       fontSize: termFontSize(),
       fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
       theme: termTheme(),
     });
     if (window.FitAddon && window.FitAddon.FitAddon) {
-      termFit = new window.FitAddon.FitAddon();
-      termTerm.loadAddon(termFit);
+      client.fit = new window.FitAddon.FitAddon();
+      client.term.loadAddon(client.fit);
     }
-    termTerm.open(termHost);
-    termTerm.onData((data) => {
-      if (termSocket && termSocket.readyState === 1) termSocket.send(new TextEncoder().encode(data));
+    client.term.open(client.host);
+    if (slot === termSlot) showTermSlot(slot);
+    client.term.onData((data) => {
+      if (client.socket && client.socket.readyState === 1) {
+        client.socket.send(new TextEncoder().encode(data));
+      }
     });
-    const socket = new WebSocket(wsUrl(`workspace/${encodeURIComponent(chatId)}/shell?slot=${encodeURIComponent(termSlot || "1")}`));
-    termSocket = socket;
-    let fatal = false;
+    const socket = new WebSocket(wsUrl(`workspace/${encodeURIComponent(chatId)}/shell?slot=${encodeURIComponent(slot)}`));
+    client.socket = socket;
+    if (slot === termSlot) syncActiveTermGlobals();
     socket.binaryType = "arraybuffer";
     socket.onopen = () => {
-      if (termGen !== gen || termSocket !== socket) return;
-      if (termNote && termNote.textContent === "Reconnecting…") termNote.textContent = "";
-      fitTerm();
-      if (termTerm) termTerm.focus();
+      if (client.gen !== myGen || client.socket !== socket) return;
+      if (slot === termSlot && termNote && termNote.textContent === "Reconnecting…") termNote.textContent = "";
+      if (slot === termSlot) {
+        fitTerm();
+        if (client.term) client.term.focus();
+      }
     };
     socket.onmessage = (event) => {
-      if (termGen !== gen || termSocket !== socket || !termTerm) return;
+      if (client.gen !== myGen || client.socket !== socket || !client.term) return;
       if (typeof event.data === "string") {
         try {
           const payload = JSON.parse(event.data);
           if (payload && payload.type === "error") {
-            fatal = true;
-            if (termNote) termNote.textContent = payload.message || "install docker";
-            termTerm.write(`\r\n${payload.message || "install docker"}\r\n`);
+            client.fatal = true;
+            if (slot === termSlot && termNote) termNote.textContent = payload.message || "install docker";
+            client.term.write(`\r\n${payload.message || "install docker"}\r\n`);
+          } else if (payload && payload.type === "exit") {
+            client.fatal = true;
+            client.ended = true;
           }
         } catch {
-          termTerm.write(event.data);
+          client.term.write(event.data);
         }
         return;
       }
-      if (termNote && termNote.textContent === "Reconnecting…") termNote.textContent = "";
-      termTerm.write(new Uint8Array(event.data));
+      if (slot === termSlot && termNote && termNote.textContent === "Reconnecting…") termNote.textContent = "";
+      client.term.write(new Uint8Array(event.data));
     };
     socket.onclose = () => {
-      if (termGen !== gen || termSocket !== socket) return;
-      termSocket = null;
-      if (!termWanted || fatal) {
-        if (termWanted && termNote && !termNote.textContent) termNote.textContent = "Disconnected.";
+      if (client.gen !== myGen || client.socket !== socket) return;
+      client.socket = null;
+      if (slot === termSlot) syncActiveTermGlobals();
+      if (client.ended && termWanted) {
+        closeTermSlot(slot);
+        return;
+      }
+      if (!termWanted || client.fatal) {
+        if (termWanted && slot === termSlot && termNote && !termNote.textContent) {
+          termNote.textContent = "Disconnected.";
+        }
         return;
       }
       const next = (retries || 0) + 1;
       if (next > 8) {
-        if (termNote) termNote.textContent = "Disconnected.";
+        if (slot === termSlot && termNote) termNote.textContent = "Disconnected.";
         return;
       }
-      if (termNote) termNote.textContent = "Reconnecting…";
+      if (slot === termSlot && termNote) termNote.textContent = "Reconnecting…";
       window.setTimeout(() => {
-        if (termGen !== gen || !termWanted) return;
-        disposeTermClient().then(() => connectTerm(activeWorkspaceId(), gen, next));
+        if (client.gen !== myGen || !termWanted) return;
+        disposeTermClient(slot).then(() => connectTerm(activeWorkspaceId(), null, next, slot));
       }, Math.min(120 * next, 800));
     };
     requestAnimationFrame(() => {
       requestAnimationFrame(() => {
-        if (termGen !== gen || termSocket !== socket) return;
-        fitTerm();
-        if (termTerm) termTerm.focus();
+        if (client.gen !== myGen || client.socket !== socket) return;
+        if (slot === termSlot) {
+          fitTerm();
+          if (client.term) client.term.focus();
+        }
       });
     });
   }
@@ -8140,31 +8483,32 @@ function mountChat(root) {
   function openTerm() {
     const chatId = activeWorkspaceId();
     if (!chatId) return;
-    paintTermTabs();
-    const gen = ++termGen;
     termWanted = true;
     termOpen = true;
     if (termPane) termPane.hidden = false;
     setTermH(termH, false);
     if (filesTermBtn) filesTermBtn.classList.add("is-on");
+    paintTermTabs();
+    const start = () => {
+      if (!termWanted) return;
+      if (termNote && termNote.textContent === "Loading terminal…") termNote.textContent = "";
+      showTermSlot(termSlot);
+      const client = termClients[termSlot];
+      if (termClientLive(client)) {
+        fitTerm();
+        if (client.term) client.term.focus();
+        return;
+      }
+      connectTerm(chatId, null, 0, termSlot);
+    };
     if (typeof window.Terminal !== "function") {
       if (termNote) termNote.textContent = "Loading terminal…";
-      TabbyCodeTerminal.ensureXterm().then(() => {
-        if (termGen !== gen || !termWanted) return;
-        if (termNote) termNote.textContent = "";
-        disposeTermClient().then(() => {
-          if (termGen !== gen || !termWanted) return;
-          connectTerm(chatId, gen, 0);
-        });
-      }).catch(() => {
+      TabbyCodeTerminal.ensureXterm().then(start).catch(() => {
         if (termNote) termNote.textContent = "Terminal failed to load.";
       });
       return;
     }
-    disposeTermClient().then(() => {
-      if (termGen !== gen || !termWanted) return;
-      connectTerm(chatId, gen, 0);
-    });
+    start();
   }
 
   function toggleTerm() {
@@ -8174,34 +8518,53 @@ function mountChat(root) {
 
   function paintTermTabs() {
     if (!termTabsEl) return;
-    termTabsEl.hidden = termSlots.length < 2;
+    termTabsEl.hidden = !termOpen || termSlots.length < 1;
     termTabsEl.replaceChildren();
     termSlots.forEach((slot) => {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "chat-term-tab" + (slot.id === termSlot ? " is-active" : "");
-      btn.dataset.termSlot = slot.id;
-      btn.textContent = slot.label || slot.id;
-      termTabsEl.appendChild(btn);
+      const item = document.createElement("div");
+      item.className = "chat-term-tab" + (slot.id === termSlot ? " is-active" : "");
+      item.dataset.termSlot = slot.id;
+      const openBtn = document.createElement("button");
+      openBtn.type = "button";
+      openBtn.className = "chat-term-tab-open";
+      openBtn.dataset.termSlot = slot.id;
+      openBtn.textContent = slot.label || slot.id;
+      const closeBtn = document.createElement("button");
+      closeBtn.type = "button";
+      closeBtn.className = "chat-term-tab-close";
+      closeBtn.dataset.termClose = slot.id;
+      closeBtn.setAttribute("aria-label", "Close terminal " + (slot.label || slot.id));
+      closeBtn.textContent = "×";
+      item.appendChild(openBtn);
+      item.appendChild(closeBtn);
+      termTabsEl.appendChild(item);
     });
   }
 
   function switchTermSlot(id) {
     const next = String(id || "1");
-    if (next === termSlot && termOpen) return;
+    if (next === termSlot && termOpen && termClientLive(termClients[next])) {
+      showTermSlot(next);
+      fitTerm();
+      return;
+    }
     termSlot = next;
     if (!termSlots.some((slot) => slot.id === next)) {
       termSlots.push({ id: next, label: next });
     }
     paintTermTabs();
-    if (termOpen) {
-      const chatId = activeWorkspaceId();
-      const gen = ++termGen;
-      disposeTermClient().then(() => {
-        if (termGen !== gen || !termWanted) return;
-        connectTerm(chatId, gen, 0);
-      });
-    } else openTerm();
+    if (!termOpen) {
+      openTerm();
+      return;
+    }
+    showTermSlot(next);
+    const client = termClients[next];
+    if (termClientLive(client)) {
+      fitTerm();
+      if (client.term) client.term.focus();
+      return;
+    }
+    connectTerm(activeWorkspaceId(), null, 0, next);
   }
 
   function addTermSlot() {
@@ -8951,10 +9314,11 @@ function mountChat(root) {
   bindFilesSplit(root.querySelector("#chat-files-changes-resize"), "changes");
   bindFilesSplit(root.querySelector("#chat-files-history-resize"), "history");
   window.addEventListener("tabby-zoom-change", () => {
-    if (termTerm) {
-      termTerm.options.fontSize = termFontSize();
-      fitTerm();
-    }
+    const size = termFontSize();
+    Object.keys(termClients).forEach((id) => {
+      if (termClients[id] && termClients[id].term) termClients[id].term.options.fontSize = size;
+    });
+    if (termOpen) fitTerm();
     resizeInput();
   });
   window.addEventListener("resize", () => {
@@ -11938,6 +12302,8 @@ function mountChat(root) {
     }
     let statusNotes = [];
     let lastNote = "";
+    let prefillText = "";
+    let prefillBlock = null;
     const storedElapsed = Number(elapsed_s);
     let elapsedSec = Number.isFinite(storedElapsed) && storedElapsed > 0
       ? Math.max(1, Math.round(storedElapsed))
@@ -12332,7 +12698,7 @@ function mountChat(root) {
 
     function hasTrace() {
       const thought = reasoningShownAsAnswer(answerText, reasoningText) ? "" : reasoningText;
-      return Boolean(thought || steps.some(stepIsVisible) || statusNotes.length);
+      return Boolean(thought || prefillText || steps.some(stepIsVisible) || statusNotes.length);
     }
 
     let followThought = true;
@@ -12423,7 +12789,7 @@ function mountChat(root) {
           toolStepPath(step) || "",
           String((step && step.result) || "").length,
         ].join(":");
-      }).join("|");
+      }).join("|") + (prefillText ? "|prefill" : "");
     }
 
     function freezeLiveReason() {
@@ -12465,6 +12831,38 @@ function mountChat(root) {
       thought.appendChild(block);
     }
 
+    function ensureLivePrefillBlock() {
+      if (!prefillText || reasoningFromModel || visibleAnswerText(answerText)) {
+        if (prefillBlock) {
+          prefillBlock.remove();
+          prefillBlock = null;
+        }
+        return null;
+      }
+      if (!prefillBlock) {
+        prefillBlock = document.createElement("div");
+        prefillBlock.className = "think-prefill";
+      }
+      prefillBlock.textContent = prefillText;
+      if (prefillBlock.parentNode !== thought) thought.appendChild(prefillBlock);
+      else if (prefillBlock !== thought.lastElementChild) thought.appendChild(prefillBlock);
+      return prefillBlock;
+    }
+
+    function clearPrefillProgress() {
+      if (!prefillText && !prefillBlock) return;
+      prefillText = "";
+      if (prefillBlock) {
+        prefillBlock.remove();
+        prefillBlock = null;
+      }
+      if (/^Reading prompt\b/i.test(activityLabel)) {
+        activityLabel = "Thinking";
+        label.textContent = "Thinking";
+        paintRunStatus();
+      }
+    }
+
     function paintThought() {
       paintStepCount();
       if (!hasTrace()) {
@@ -12479,6 +12877,7 @@ function mountChat(root) {
       // whole trace every token stacks the new paint on the reply below.
       if (live && thought.childElementCount && sig === thoughtStepSig) {
         ensureLiveReasonBlock();
+        ensureLivePrefillBlock();
         thought.hidden = false;
         stickThought();
         return;
@@ -12491,6 +12890,8 @@ function mountChat(root) {
         if (row) thought.appendChild(row);
       });
       appendReasonBlock(live);
+      prefillBlock = null;
+      ensureLivePrefillBlock();
       thoughtStepSig = sig;
       thought.hidden = (finished || imageHoldActive) ? !expanded : false;
       if (finished || imageHoldActive) {
@@ -12631,8 +13032,27 @@ function mountChat(root) {
       },
       addStatusNote,
       beginImageHold,
+      setPrefillProgress(progress) {
+        if (finished || imageHoldActive || reasoningFromModel) return;
+        if (visibleAnswerText(answerText)) return;
+        const line = formatPrefillProgress(progress);
+        if (!line) return;
+        prefillText = line;
+        if (canShowPrefillLabel(activityLabel)) {
+          activityLabel = line;
+          label.textContent = line;
+          head.hidden = false;
+          setProcessing(true);
+          paintRunStatus();
+        }
+        paintThoughtSoon();
+        thought.hidden = false;
+        stickLog();
+      },
+      clearPrefillProgress,
       addStep(step, origin) {
         if (!step || typeof step !== "object") return;
+        clearPrefillProgress();
         if (!reasoningFromModel && reasoningText && statusNotes.includes(reasoningText)) {
           reasoningText = "";
         }
@@ -12673,6 +13093,7 @@ function mountChat(root) {
       },
       setReasoning(text) {
         if (!text) return;
+        clearPrefillProgress();
         reasoningFromModel = true;
         reasoningText = text;
         if (!finished && !imageHoldActive && tabbyStatusLabelPriority(activityLabel) < 3) {
@@ -12688,6 +13109,7 @@ function mountChat(root) {
       setAnswer(text) {
         const value = visibleAnswerText(text);
         if (!value) return;
+        clearPrefillProgress();
         const imageReply = looksLikeImageReply(String(text || ""));
         if (imageHoldActive && !imageReply) return;
         showAnswer(displayAnswer(text), text);
@@ -12718,6 +13140,7 @@ function mountChat(root) {
         }
         const alreadySettled = finished;
         finished = true;
+        clearPrefillProgress();
         if (stopped) wasStopped = true;
         if (ticker) {
           clearInterval(ticker);
@@ -12796,6 +13219,8 @@ function mountChat(root) {
         reasoningText = "";
         reasoningFromModel = false;
         answerText = "";
+        prefillText = "";
+        prefillBlock = null;
         if (bubbleMounted) {
           bubble.innerHTML = "";
           bubble.hidden = true;
@@ -15061,14 +15486,18 @@ function mountChat(root) {
   async function send(text, opts) {
     const replay = Boolean(opts && opts.replay);
     const resume = Boolean(opts && opts.resume);
+    const continueTurn = Boolean(opts && opts.continueTurn);
     const chatId = (opts && opts.chatId) || flightChatId || store.activeId;
     flightChatId = chatId;
     const targetChat = store.chats.find((item) => item.id === chatId);
     const sendAgent = chatMode(targetChat) === "code"
-      ? normalizeAgent((opts && opts.agent) || codeAgent)
+      ? normalizeAgent((opts && opts.agent) || (targetChat && targetChat.turnActive && targetChat.turnActive.agent) || codeAgent)
+      : "";
+    const priorRun = (resume || continueTurn)
+      ? String(((lastRealUserItemFor(chatId) || {}).historyRun) || "").trim()
       : "";
     const historyRun = sendAgent
-      ? (crypto.randomUUID ? crypto.randomUUID() : `run-${Date.now().toString(36)}`)
+      ? (priorRun || (crypto.randomUUID ? crypto.randomUUID() : `run-${Date.now().toString(36)}`))
       : "";
     if (historyRun) lastHistoryRun = historyRun;
     if (sendAgent === "plan") beginLivePlanChecklist(chatId);
@@ -15080,7 +15509,7 @@ function mountChat(root) {
       startChecklistBuild(chatId);
     }
     const list = liveMessages(chatId);
-    if (resume) {
+    if (resume || continueTurn) {
       const prompt = String((opts && opts.prompt) || "").trim();
       if (prompt && !hasUserTurn({ messages: list })) {
         list.push({ role: "user", content: prompt, createdAt: Date.now() });
@@ -15133,10 +15562,10 @@ function mountChat(root) {
     } else {
       persist();
     }
-    const activity = resume
+    const activity = (resume || continueTurn)
       ? {
         label: "Thinking",
-        kind: (opts && opts.kind) || "chat",
+        kind: (opts && opts.kind) || (sendAgent ? "code" : "chat"),
         processing: (opts && opts.kind) === "image",
       }
       : activityFromPrompt(outboundText, sendAgent);
@@ -15152,19 +15581,31 @@ function mountChat(root) {
     let streamResume = resume;
     let networkTries = 0;
     let restartTries = 0;
-    let toolRounds = 0;
+    let toolRounds = (resume || continueTurn) ? savedCodeToolRounds(liveMessages(chatId)) : 0;
     let toolCalls = [];
     let agentEmptyNudges = 0;
     let agentDoneNudges = 0;
     let mutateFailed = false;
+    let reuseSavedAssistant = false;
+    let skipCompletion = false;
     const mutatedPaths = new Set();
     const seenInspect = new Set();
+    if (sendAgent) markCodeTurnActive(targetChat, sendAgent);
+    if (continueTurn) {
+      streamResume = false;
+      const pending = pendingCodeToolState(liveMessages(chatId));
+      if (pending && pending.remaining.length) {
+        skipCompletion = true;
+        reuseSavedAssistant = true;
+        toolCalls = remainingToolCalls(pending);
+      }
+    }
     await persist({ flush: true });
     async function retryAfterRestart() {
       if (stopKind || restartTries >= 4) return false;
       restartTries += 1;
-      // Chat can resend the last turn. Code must not start a new mixed
-      // generate after reboot — that looks like a prompt nobody sent.
+      // Chat can resend the last turn. Code reattaches if the flight is still
+      // live, then continues from the last saved tool step after a restart.
       streamResume = Boolean(sendAgent);
       assembled = "";
       reasoning = "";
@@ -15173,14 +15614,18 @@ function mountChat(root) {
         working,
         activity,
         sendAgent
-          ? "The API is back. Catching up if that reply is still running."
+          ? "The API is back. Continuing from the last saved step."
           : "The API is back. Sending again."
       );
     }
     agentTurn:
     while (true) {
-    toolCalls = [];
+    if (!skipCompletion) toolCalls = [];
     while (true) {
+      if (skipCompletion) {
+        skipCompletion = false;
+        break;
+      }
       if (!streamResume) await attachPendingVision(chatId);
       const body = streamResume
         ? { resume: true, conversation_id: chatId, stream: true }
@@ -15233,6 +15678,8 @@ function mountChat(root) {
               await TabbyUI.alertThinkingOnlyWrite(TabbyUI.lastGpuStatus, detail);
             }
             stopKind = "stop";
+            clearCodeTurnActive(chatId);
+            persist();
             return;
           }
           const msg = TabbyUI.httpErrorMessage
@@ -15299,6 +15746,7 @@ function mountChat(root) {
               if (event.usage) takeStreamUsage(event.usage, chatId);
               if (event.prompt_progress && event.prompt_progress.total) {
                 noteLivePrompt(event.prompt_progress.total);
+                if (working.setPrefillProgress) working.setPrefillProgress(event.prompt_progress);
               }
               if (event.timings) {
                 if (event.timings.prompt_n) noteLivePrompt(event.timings.prompt_n);
@@ -15356,6 +15804,7 @@ function mountChat(root) {
                 }
               }
               if (event.tool_calls) {
+                if (working.clearPrefillProgress) working.clearPrefillProgress();
                 toolCalls = mergeToolCallDeltas(toolCalls, event.tool_calls);
                 noteLiveStreamTools(event.tool_calls);
               }
@@ -15441,14 +15890,49 @@ function mountChat(root) {
         break;
       }
     }
+    const emptyResume = Boolean(
+      streamResume
+      && sendAgent
+      && !stopKind
+      && !normalizeToolCalls(toolCalls).length
+      && !String(assembled || "").trim()
+      && !reasoning
+    );
+    if (emptyResume) {
+      const liveChat = store.chats.find((item) => item.id === chatId) || targetChat;
+      if (liveChat) liveChat.messages = liveMessages(chatId);
+      if (codeTurnCanContinue(liveChat || { messages: liveMessages(chatId), mode: "code", turnActive: targetChat && targetChat.turnActive })) {
+        const pending = pendingCodeToolState(liveMessages(chatId));
+        streamResume = false;
+        networkTries = 0;
+        assembled = "";
+        reasoning = "";
+        if (pending && pending.remaining.length) {
+          reuseSavedAssistant = true;
+          toolCalls = remainingToolCalls(pending);
+        } else {
+          if (working.resetLive) working.resetLive();
+          working.setActivity("Thinking", {
+            processing: false,
+            note: "The API is back. Continuing from the last saved step.",
+          });
+          continue agentTurn;
+        }
+      }
+    }
     const calls = sendAgent && !stopKind ? normalizeToolCalls(toolCalls) : [];
     if (calls.length) {
       const list = liveMessages(chatId);
-      const assistantItem = { role: "assistant", content: assembled, createdAt: Date.now() };
-      if (historyRun) assistantItem.historyRun = historyRun;
-      if (reasoning) assistantItem.reasoning = reasoning;
-      assistantItem.tool_calls = cleanedToolCalls(toolCalls);
-      list.push(assistantItem);
+      if (!reuseSavedAssistant) {
+        const assistantItem = { role: "assistant", content: assembled, createdAt: Date.now() };
+        if (historyRun) assistantItem.historyRun = historyRun;
+        if (reasoning) assistantItem.reasoning = reasoning;
+        assistantItem.tool_calls = cleanedToolCalls(toolCalls);
+        list.push(assistantItem);
+        await persist({ flush: true });
+      }
+      const finishingSavedRound = reuseSavedAssistant;
+      reuseSavedAssistant = false;
       const userText = lastUserTextFor(chatId);
       const workspace = workspaceId(targetChat) || activeWorkspaceId();
       let ranMutate = false;
@@ -15512,6 +15996,7 @@ function mountChat(root) {
         if (ran.imagePreview) toolItem.imagePreview = ran.imagePreview;
         if (historyRun) toolItem.historyRun = historyRun;
         list.push(toolItem);
+        await persist({ flush: true });
         if (isInspectToolCall(call)) {
           seenInspect.add(inspectToolSignature(call));
           if (!skipInspect) ranInspect = true;
@@ -15548,7 +16033,7 @@ function mountChat(root) {
         if (stopKind) break;
       }
       persist();
-      toolRounds += 1;
+      if (!finishingSavedRound) toolRounds += 1;
       const allInspectSkipped = !ranMutate && !ranInspect && mutatedPaths.size && !roundMutateFailed;
       if (!stopKind && !streamResume && allInspectSkipped && !visibleAnswerText(assembled) && agentDoneNudges < 1 && !mutateFailed) {
         agentDoneNudges += 1;
@@ -15655,7 +16140,7 @@ function mountChat(root) {
     let savedSteps = [];
     const emptyReply = !String(assembled || "").trim() && !reasoning;
     const steerEmpty = stopKind === "steer" && emptyReply;
-    const resumeEmpty = Boolean((resume || networkTries) && !stopKind && emptyReply);
+    const resumeEmpty = Boolean(((resume && streamResume) || networkTries) && !stopKind && emptyReply);
     const imageHoldEmpty =
       !userStopped
       && Boolean(working.heldJobId)
@@ -15755,6 +16240,8 @@ function mountChat(root) {
     if (chatMode(store.chats.find((item) => item.id === chatId)) === "code") {
       if (chatsShareWorkspace(chatId)) refreshFiles();
     }
+    clearCodeTurnActive(chatId);
+    persist();
   }
 
   async function runLoop(firstText, opts) {
@@ -15785,7 +16272,8 @@ function mountChat(root) {
     try {
       let next = firstText;
       let sendOpts = opts;
-      if (opts && opts.resume) {
+      if (opts && (opts.resume || opts.continueTurn)) {
+        if (opts.chatId) flightChatId = opts.chatId;
         await send("", Object.assign({}, opts, { chatId: flightChatId }));
         sendOpts = undefined;
         next = takeQueue(flightChatId);
@@ -15860,6 +16348,10 @@ function mountChat(root) {
     } finally {
       if (filesTicker) clearInterval(filesTicker);
       const endedChatId = flightChatId;
+      if (stopKind === "stop" && endedChatId) {
+        clearCodeTurnActive(endedChatId);
+        persist();
+      }
       inFlight = false;
       loopBusy = false;
       abortController = null;
@@ -17239,27 +17731,112 @@ function mountChat(root) {
       if (path) gitHandle("toggle", path);
     });
   }
-  if (tabsBar) {
-    tabsBar.addEventListener("click", (event) => {
+  function onStageTabClick(event) {
+    const item = event.target.closest("[data-tab]");
+    if (!item) return;
+    if (event.target.closest("[data-chat-hide]")) {
+      setChatOpen(false);
+      return;
+    }
+    if (!item.dataset.tab && !stageSplit().showLog && (stageSplit().fold || stageSplit().previewAsTab || stageSplit().hasCodeView)) {
+      showChatBeside();
+      return;
+    }
+    if (event.target.closest("[data-tab-close]")) {
+      closeTab(item.dataset.tab);
+      return;
+    }
+    if (event.altKey && item.dataset.tab) {
+      openFileTab(item.dataset.tab, { host: "split" });
+      return;
+    }
+    activateTab(item.dataset.tab);
+  }
+
+  function stageTabPathFromEvent(event) {
+    const transfer = event.dataTransfer;
+    if (!transfer) return null;
+    if (![...transfer.types].includes(STAGE_TAB_DRAG)) return null;
+    return transfer.getData(STAGE_TAB_DRAG);
+  }
+
+  function bindStageTabBar(bar) {
+    if (!bar) return;
+    bar.addEventListener("click", onStageTabClick);
+    bar.addEventListener("dragstart", (event) => {
       const item = event.target.closest("[data-tab]");
-      if (!item) return;
-      if (event.target.closest("[data-chat-hide]")) {
-        setChatOpen(false);
+      if (!item || !bar.contains(item)) return;
+      if (event.target.closest("[data-tab-close], [data-chat-hide]")) {
+        event.preventDefault();
         return;
       }
-      if (!item.dataset.tab && !stageSplit().showLog && (stageSplit().fold || stageSplit().previewAsTab)) {
-        showChatBeside();
-        return;
-      }
-      if (event.target.closest("[data-tab-close]")) {
-        closeTab(item.dataset.tab);
-        return;
-      }
-      if (event.altKey && item.dataset.tab) {
-        openFileTab(item.dataset.tab, { host: "split" });
-        return;
-      }
-      activateTab(item.dataset.tab);
+      event.dataTransfer.setData(STAGE_TAB_DRAG, item.dataset.tab || "");
+      event.dataTransfer.setData("text/plain", item.dataset.tab || "Chat");
+      event.dataTransfer.effectAllowed = "move";
+      item.classList.add("is-dragging");
+    });
+    bar.addEventListener("dragend", (event) => {
+      const item = event.target.closest("[data-tab]");
+      if (item) item.classList.remove("is-dragging");
+      bar.classList.remove("is-drop");
+      const stage = root.querySelector("#chat-stage");
+      if (stage) stage.classList.remove("is-tab-drop");
+    });
+    bar.addEventListener("dragover", (event) => {
+      if (![...(event.dataTransfer.types || [])].includes(STAGE_TAB_DRAG)) return;
+      event.preventDefault();
+      event.dataTransfer.dropEffect = "move";
+      bar.classList.add("is-drop");
+    });
+    bar.addEventListener("dragleave", () => bar.classList.remove("is-drop"));
+    bar.addEventListener("drop", (event) => {
+      const path = stageTabPathFromEvent(event);
+      bar.classList.remove("is-drop");
+      if (path == null) return;
+      event.preventDefault();
+      // Dropping back onto a tab group joins Chat and the files again.
+      if (chatBeside) joinStageTabs();
+    });
+  }
+
+  bindStageTabBar(tabsBar);
+  bindStageTabBar(codeTabsBar);
+  bindStageTabBar(chatTabsBar);
+
+  const stageMain = root.querySelector("#chat-stage-main");
+  if (stageMain) {
+    stageMain.addEventListener("dragover", (event) => {
+      if (![...(event.dataTransfer.types || [])].includes(STAGE_TAB_DRAG)) return;
+      event.preventDefault();
+      event.dataTransfer.dropEffect = "move";
+      stageMain.classList.add("is-tab-drop");
+    });
+    stageMain.addEventListener("dragleave", (event) => {
+      if (event.target === stageMain) stageMain.classList.remove("is-tab-drop");
+    });
+    stageMain.addEventListener("drop", (event) => {
+      const path = stageTabPathFromEvent(event);
+      stageMain.classList.remove("is-tab-drop");
+      if (path == null) return;
+      if (event.target.closest("#chat-tabs, #chat-code-tabs, #chat-chat-tabs")) return;
+      event.preventDefault();
+      // Split only when the tab is dragged away from the tabbed group.
+      if (!chatBeside) splitStageFromTab(path);
+    });
+  }
+
+  if (breadcrumbEl) {
+    breadcrumbEl.addEventListener("click", (event) => {
+      const btn = event.target.closest("[data-file-close]");
+      if (!btn) return;
+      closeTab(btn.dataset.fileClose || activeTab);
+    });
+  }
+  if (editorSplitPane) {
+    editorSplitPane.addEventListener("click", (event) => {
+      const btn = event.target.closest("[data-split-close]");
+      if (!btn) return;
+      if (splitPath) closeTab(splitPath);
     });
   }
   if (editorPane) {
@@ -17331,6 +17908,10 @@ function mountChat(root) {
       }
       if (btn.dataset.edit === "retry-editor") remountEditor();
       if (btn.dataset.edit === "md-preview" && tab) showMarkdownPreview(tab);
+      if (btn.dataset.edit === "close" && tab) {
+        closeTab(tab.path);
+        return;
+      }
       if (btn.dataset.edit === "split") toggleSplitEditor();
       if (btn.dataset.edit === "crop" && tab) beginCrop(tab);
       if (btn.dataset.edit === "crop-cancel" && tab) cancelCrop(tab);
@@ -17400,8 +17981,20 @@ function mountChat(root) {
   if (termNewBtn) termNewBtn.addEventListener("click", () => addTermSlot());
   if (termTabsEl) {
     termTabsEl.addEventListener("click", (event) => {
+      const closeBtn = event.target.closest("[data-term-close]");
+      if (closeBtn) {
+        closeTermSlot(closeBtn.dataset.termClose);
+        return;
+      }
       const btn = event.target.closest("[data-term-slot]");
       if (btn) switchTermSlot(btn.dataset.termSlot);
+    });
+    termTabsEl.addEventListener("auxclick", (event) => {
+      if (event.button !== 1) return;
+      const item = event.target.closest("[data-term-slot]");
+      if (!item) return;
+      event.preventDefault();
+      closeTermSlot(item.dataset.termSlot);
     });
   }
   if (folderNewBtn) folderNewBtn.addEventListener("click", () => promptNewFolder());
@@ -17937,6 +18530,20 @@ function mountChat(root) {
       if (chat && !isWorkspaceRoot(chat) && awaitsAnswer(chat)) {
         await refreshChatFromServer(done);
       }
+      const resumeChat = codeTurnResumeChat();
+      if (resumeChat) {
+        if (store.activeId !== resumeChat.id) loadChat(resumeChat.id, true);
+        runLoop("", {
+          replay: true,
+          continueTurn: true,
+          chatId: resumeChat.id,
+          agent: (resumeChat.turnActive && resumeChat.turnActive.agent) || codeAgent,
+          kind: "code",
+        }).catch((err) => {
+          addBubble("assistant", `Error: ${err.message}`);
+          persist();
+        });
+      }
       return;
     }
     const chatId = String(queue.chat_id || "").trim();
@@ -17985,6 +18592,7 @@ function mountChat(root) {
     paintTermTabs: paintTermTabs,
     switchTermSlot: switchTermSlot,
     addTermSlot: addTermSlot,
+    closeTermSlot: closeTermSlot,
     disposeTermClient: disposeTermClient,
     termFontSize: termFontSize,
     isOpen: function () { return termOpen; },

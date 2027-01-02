@@ -1285,6 +1285,352 @@ class CopyJobWorkspaceTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("images/header.png", text)
         self.assertIn("images/header.webp", text)
 
+    async def _run_code_batch(self, items, generate_image):
+        from endpoints.core.image_jobs import (
+            McpImageJob,
+            _run_mcp_image_job,
+            reset_mcp_image_jobs_for_tests,
+        )
+
+        saved = {"n": 0}
+
+        def save_png(raw, owner=None):
+            saved["n"] += 1
+            path = Path(self._batch_dir.name) / f"generated-{saved['n']}.png"
+            path.write_bytes(raw or b"\x89PNG")
+            return path
+
+        job = McpImageJob(
+            id="job-code-batch",
+            items=items,
+            restore=True,
+            api_base="https://gpu.example/v1",
+            wait_text="",
+            wait_s=0,
+        )
+        with (
+            mock.patch("images.jobs.loaded_tabby_name", return_value="qwen"),
+            mock.patch("images.jobs.last_profile", return_value="qwen"),
+            mock.patch("images.jobs.ensure_comfy", new=mock.AsyncMock()),
+            mock.patch("images.jobs.reload_last_llm", new=mock.AsyncMock()) as reload,
+            mock.patch("images.jobs.comfy_up", return_value=True),
+            mock.patch("images.jobs.generate_image", side_effect=generate_image),
+            mock.patch("images.jobs.save_generated_image", side_effect=save_png),
+            mock.patch(
+                "common.gpu_mode.public_image_url",
+                side_effect=lambda name, api_base=None, bust=False: (
+                    f"https://gpu.example/v1/images/{name}"
+                ),
+            ),
+        ):
+            await _run_mcp_image_job(job, 0)
+        reload.assert_awaited()
+        await reset_mcp_image_jobs_for_tests()
+        return job
+
+    async def test_failed_dest_does_not_skip_remaining_images(self):
+        from endpoints.core.image_jobs import McpImageItem, reset_mcp_image_jobs_for_tests
+
+        self._batch_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._batch_dir.cleanup)
+        with mock.patch("common.gpu_mode.GENERATED_DIR", Path(self._batch_dir.name)):
+            await reset_mcp_image_jobs_for_tests()
+            calls = []
+
+            def generate_image(prompt, *_args, **_kwargs):
+                calls.append(prompt)
+                if "whale-anatomy" in prompt or "wireframe" in prompt:
+                    raise RuntimeError("ComfyUI finished but produced no media")
+                return b"\x89PNG"
+
+            job = await self._run_code_batch(
+                [
+                    McpImageItem(
+                        prompt="qwen-image: bio lab interior",
+                        output_path="technology/bio-lab.png",
+                    ),
+                    McpImageItem(
+                        prompt=(
+                            "qwen-image: whale anatomy diagram with wireframe "
+                            "overlay of internal organs"
+                        ),
+                        output_path="technology/whale-anatomy.png",
+                    ),
+                    McpImageItem(
+                        prompt="qwen-image: portrait of Dr Elyse Voss",
+                        output_path="team/dr-elyse-voss.png",
+                    ),
+                    McpImageItem(
+                        prompt="qwen-image: gallery still of the aurora lounge",
+                        output_path="gallery/aurora-1.png",
+                    ),
+                ],
+                generate_image,
+            )
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(job.items[0].status, "done")
+        self.assertEqual(job.items[1].status, "error")
+        self.assertIn("produced no media", job.items[1].error)
+        self.assertEqual(job.items[2].status, "done")
+        self.assertEqual(job.items[3].status, "done")
+        self.assertEqual(job.status, "done")
+        self.assertEqual(len(job.urls), 3)
+        self.assertIn("technology/whale-anatomy.png", job.error)
+
+    async def test_empty_dest_is_recorded_and_later_dests_still_run(self):
+        from endpoints.core.image_jobs import McpImageItem, reset_mcp_image_jobs_for_tests
+
+        self._batch_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._batch_dir.cleanup)
+        with mock.patch("common.gpu_mode.GENERATED_DIR", Path(self._batch_dir.name)):
+            await reset_mcp_image_jobs_for_tests()
+            calls = []
+
+            async def empty_then_ok(specs, **_kwargs):
+                prompt = specs[0]["prompt"]
+                calls.append(prompt)
+                if "whale-anatomy" in specs[0].get("prompt", "") or len(calls) == 2:
+                    return []
+                path = Path(self._batch_dir.name) / f"generated-{len(calls)}.png"
+                path.write_bytes(b"\x89PNG")
+                return [path]
+
+            from endpoints.core.image_jobs import (
+                McpImageJob,
+                _run_mcp_image_job,
+            )
+
+            job = McpImageJob(
+                id="job-empty-dest",
+                items=[
+                    McpImageItem(
+                        prompt="qwen-image: bio lab interior",
+                        output_path="technology/bio-lab.png",
+                    ),
+                    McpImageItem(
+                        prompt="qwen-image: whale anatomy",
+                        output_path="technology/whale-anatomy.png",
+                    ),
+                    McpImageItem(
+                        prompt="qwen-image: portrait of Dr Elyse Voss",
+                        output_path="team/dr-elyse-voss.png",
+                    ),
+                ],
+                restore=False,
+                api_base="https://gpu.example/v1",
+                wait_text="",
+                wait_s=0,
+            )
+            with (
+                mock.patch("images.jobs.loaded_tabby_name", return_value=None),
+                mock.patch("images.jobs.ensure_comfy", new=mock.AsyncMock()),
+                mock.patch("images.jobs.reload_last_llm", new=mock.AsyncMock()),
+                mock.patch("images.jobs.comfy_up", return_value=True),
+                mock.patch("images.jobs._render_specs", new=empty_then_ok),
+                mock.patch(
+                    "common.gpu_mode.public_image_url",
+                    side_effect=lambda name, api_base=None, bust=False: (
+                        f"https://gpu.example/v1/images/{name}"
+                    ),
+                ),
+            ):
+                await _run_mcp_image_job(job, 0)
+            await reset_mcp_image_jobs_for_tests()
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(job.items[1].status, "error")
+        self.assertIn("produced no media", job.items[1].error)
+        self.assertEqual(job.items[0].status, "done")
+        self.assertEqual(job.items[2].status, "done")
+        self.assertEqual(job.status, "done")
+
+    async def test_flux_dest_does_not_skip_later_qwen_dests(self):
+        from endpoints.core.image_jobs import (
+            McpImageItem,
+            _new_items,
+            reset_mcp_image_jobs_for_tests,
+        )
+
+        parsed = _new_items(
+            items=[
+                {
+                    "prompt": "qwen-image: bio lab interior",
+                    "output_path": "technology/bio-lab.png",
+                },
+                {
+                    "prompt": "a fox asleep under maple trees",
+                    "output_path": "images/fox.png",
+                },
+                {
+                    "prompt": (
+                        "qwen-image: whale anatomy diagram with wireframe "
+                        "overlay of internal organs"
+                    ),
+                    "output_path": "technology/whale-anatomy.png",
+                },
+                {
+                    "prompt": "qwen-image: portrait of Dr Elyse Voss",
+                    "output_path": "team/dr-elyse-voss.png",
+                },
+            ]
+        )
+        self.assertTrue(parsed[0].prompt.lower().startswith("qwen-image:"))
+        self.assertFalse(parsed[1].prompt.lower().startswith("qwen-image:"))
+        self.assertTrue(parsed[2].prompt.lower().startswith("qwen-image:"))
+        self.assertIn("wireframe", parsed[2].prompt.lower())
+
+        self._batch_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._batch_dir.cleanup)
+        with mock.patch("common.gpu_mode.GENERATED_DIR", Path(self._batch_dir.name)):
+            await reset_mcp_image_jobs_for_tests()
+            calls = []
+
+            def generate_image(prompt, *_args, **_kwargs):
+                calls.append(prompt)
+                return b"\x89PNG"
+
+            job = await self._run_code_batch(parsed, generate_image)
+        self.assertEqual(
+            calls,
+            [item.prompt for item in parsed],
+        )
+        self.assertTrue(all(item.status == "done" for item in job.items))
+        self.assertEqual(job.status, "done")
+        self.assertEqual(len(job.urls), 4)
+
+    def test_code_handoff_keeps_qwen_prefix_on_wireframe_dest(self):
+        from common.gpu_mode import wants_qwen_image
+        from endpoints.core.image_jobs import _new_items
+
+        items = _new_items(
+            items=[
+                {
+                    "prompt": (
+                        "qwen-image: whale anatomy diagram with wireframe "
+                        "overlay of internal organs"
+                    ),
+                    "output_path": "technology/whale-anatomy.png",
+                }
+            ]
+        )
+        self.assertTrue(items[0].prompt.lower().startswith("qwen-image:"))
+        self.assertTrue(wants_qwen_image(items[0].prompt))
+
+    async def test_reload_waits_until_flux_dest_finishes(self):
+        import asyncio
+
+        from endpoints.core.image_jobs import (
+            McpImageItem,
+            McpImageJob,
+            _run_mcp_image_job,
+            reset_mcp_image_jobs_for_tests,
+        )
+
+        self._batch_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._batch_dir.cleanup)
+        started = __import__("threading").Event()
+        release = __import__("threading").Event()
+        reload_during_render = {"value": False}
+
+        def generate_image(prompt, *_args, **_kwargs):
+            if "fox" in prompt:
+                started.set()
+                release.wait(5)
+            return b"\x89PNG"
+
+        saved = {"n": 0}
+
+        def save_png(raw, owner=None):
+            saved["n"] += 1
+            path = Path(self._batch_dir.name) / f"generated-{saved['n']}.png"
+            path.write_bytes(raw or b"\x89PNG")
+            return path
+
+        async def reload_llm(*_args, **_kwargs):
+            if not release.is_set():
+                reload_during_render["value"] = True
+
+        job = McpImageJob(
+            id="job-flux-wait",
+            items=[
+                McpImageItem(
+                    prompt="a fox asleep under maple trees",
+                    output_path="images/fox.png",
+                ),
+                McpImageItem(
+                    prompt="qwen-image: portrait of Dr Elyse Voss",
+                    output_path="team/dr-elyse-voss.png",
+                ),
+            ],
+            restore=True,
+            api_base="https://gpu.example/v1",
+            wait_text="",
+            wait_s=0,
+        )
+        with mock.patch("common.gpu_mode.GENERATED_DIR", Path(self._batch_dir.name)):
+            await reset_mcp_image_jobs_for_tests()
+            with (
+                mock.patch("images.jobs.loaded_tabby_name", return_value="qwen"),
+                mock.patch("images.jobs.last_profile", return_value="qwen"),
+                mock.patch("images.jobs.ensure_comfy", new=mock.AsyncMock()),
+                mock.patch("images.jobs.reload_last_llm", new=reload_llm),
+                mock.patch("images.jobs.comfy_up", return_value=True),
+                mock.patch("images.jobs.generate_image", side_effect=generate_image),
+                mock.patch("images.jobs.save_generated_image", side_effect=save_png),
+                mock.patch(
+                    "common.gpu_mode.public_image_url",
+                    side_effect=lambda name, api_base=None, bust=False: (
+                        f"https://gpu.example/v1/images/{name}"
+                    ),
+                ),
+            ):
+                task = asyncio.create_task(_run_mcp_image_job(job, 0))
+                self.assertTrue(await asyncio.to_thread(started.wait, 2))
+                await asyncio.sleep(0.05)
+                self.assertFalse(task.done())
+                self.assertFalse(reload_during_render["value"])
+                self.assertEqual(job.items[0].status, "running")
+                self.assertEqual(job.items[1].status, "queued")
+                release.set()
+                await task
+            await reset_mcp_image_jobs_for_tests()
+        self.assertFalse(reload_during_render["value"])
+        self.assertEqual(job.items[0].status, "done")
+        self.assertEqual(job.items[1].status, "done")
+        self.assertEqual(job.status, "done")
+
+    async def test_from_job_restore_waits_for_comfy_idle(self):
+        from endpoints.core.image_jobs import reload_last_llm
+
+        order = []
+
+        def note_idle(*_args, **_kwargs):
+            order.append("idle")
+
+        def note_stop(*_args, **_kwargs):
+            order.append("stop")
+
+        with (
+            mock.patch("images.jobs.wait_out_generating_image_jobs", new=mock.AsyncMock()),
+            mock.patch("images.jobs.available_profiles", return_value=["qwen"]),
+            mock.patch("images.jobs.last_profile", return_value="qwen"),
+            mock.patch("images.jobs.profile_backend", return_value="llamacpp"),
+            mock.patch("images.jobs.comfy_up", return_value=True),
+            mock.patch("images.jobs.wait_for_comfy_idle", side_effect=note_idle) as idle,
+            mock.patch("images.jobs.stop_comfy", side_effect=note_stop) as stop,
+            mock.patch("images.jobs.wait_gpu_vram_drain"),
+            mock.patch("images.jobs.write_mode"),
+            mock.patch("images.jobs._start_llama_profile", new=mock.AsyncMock()),
+            mock.patch("images.jobs.llama_up", return_value=True),
+            mock.patch("common.phrase_switch.set_switch_lock"),
+            mock.patch("common.phrase_switch.clear_switch_lock"),
+            mock.patch("common.switch_times.record_ready"),
+            mock.patch("sidecar.settings.is_sidecar_process", return_value=False),
+        ):
+            await reload_last_llm("qwen", from_job=True)
+        idle.assert_called_once()
+        stop.assert_called_once()
+        self.assertEqual(order, ["idle", "stop"])
+
 
 if __name__ == "__main__":
     unittest.main()

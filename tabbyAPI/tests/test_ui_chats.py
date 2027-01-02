@@ -491,6 +491,100 @@ class ChatStoreSaveWorkspaceTests(unittest.TestCase):
         self.assertTrue(chats.is_code_chat("u", "w1"))
         self.assertFalse(chats.is_code_chat("u", "missing"))
 
+    def test_in_progress_code_turn_keeps_finished_tool_calls(self):
+        chats.save_store(
+            "u",
+            {
+                "activeId": "t1",
+                "chats": [
+                    {
+                        "id": "w1",
+                        "mode": "code",
+                        "title": "App",
+                        "messages": [],
+                    },
+                    {
+                        "id": "t1",
+                        "mode": "code",
+                        "parentId": "w1",
+                        "title": "Build",
+                        "turnActive": {"agent": "agent", "startedAt": 1700000000000},
+                        "messages": [
+                            {"role": "user", "content": "write the page"},
+                            {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "c1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "Write",
+                                            "arguments": "{\"path\":\"index.html\"}",
+                                        },
+                                    },
+                                    {
+                                        "id": "c2",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "Write",
+                                            "arguments": "{\"path\":\"styles.css\"}",
+                                        },
+                                    },
+                                ],
+                            },
+                            {
+                                "role": "tool",
+                                "tool_call_id": "c1",
+                                "name": "Write",
+                                "content": "Wrote index.html",
+                            },
+                        ],
+                    },
+                ],
+            },
+        )
+        loaded = chats.load_store("u")
+        thread = next(chat for chat in loaded["chats"] if chat["id"] == "t1")
+        self.assertEqual(thread["turnActive"], {"agent": "agent", "startedAt": 1700000000000})
+        roles = [item.get("role") for item in thread["messages"]]
+        self.assertEqual(roles, ["user", "assistant", "tool"])
+        self.assertEqual(thread["messages"][1]["tool_calls"][1]["id"], "c2")
+        self.assertEqual(thread["messages"][2]["content"], "Wrote index.html")
+        root = next(chat for chat in loaded["chats"] if chat["id"] == "w1")
+        self.assertNotIn("turnActive", root)
+
+    def test_turn_active_is_dropped_on_chat_mode_and_workspace_root(self):
+        store = chats.normalize_store(
+            {
+                "chats": [
+                    {
+                        "id": "c1",
+                        "mode": "chat",
+                        "turnActive": {"agent": "agent", "startedAt": 1},
+                        "messages": [],
+                    },
+                    {
+                        "id": "w1",
+                        "mode": "code",
+                        "turnActive": {"agent": "plan", "startedAt": 2},
+                        "messages": [],
+                    },
+                    {
+                        "id": "t1",
+                        "mode": "code",
+                        "parentId": "w1",
+                        "turnActive": {"agent": "plan", "startedAt": 3},
+                        "messages": [],
+                    },
+                ]
+            }
+        )
+        by_id = {chat["id"]: chat for chat in store["chats"]}
+        self.assertNotIn("turnActive", by_id["c1"])
+        self.assertNotIn("turnActive", by_id["w1"])
+        self.assertEqual(by_id["t1"]["turnActive"], {"agent": "plan", "startedAt": 3})
+
 
 if __name__ == "__main__":
     unittest.main()

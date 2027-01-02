@@ -120,7 +120,7 @@
       return 2;
     }
     if (/^Queued$/i.test(label)) return 1;
-    if (/^Thinking$/i.test(label)) return 0;
+    if (/^(Thinking|Reading prompt)\b/i.test(label)) return 0;
     return 2;
   }
 

@@ -430,17 +430,35 @@ def _delta_reasoning_from_think(text: str, in_think: bool) -> tuple[str, str, bo
     return reasoning, content, in_think
 
 
-def prompt_progress_usage(event: dict[str, Any]) -> dict[str, int] | None:
-    """Prompt-window usage from a llama.cpp prefill progress event."""
+def _progress_int(raw: Any) -> int:
+    try:
+        return max(0, int(raw or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def prompt_progress_fields(event: dict[str, Any]) -> dict[str, int] | None:
+    """Sanitized llama.cpp prefill counters for the console wait row."""
     progress = event.get("prompt_progress") if isinstance(event, dict) else None
     if not isinstance(progress, dict):
         return None
-    try:
-        total = int(progress.get("total") or 0)
-    except (TypeError, ValueError):
-        return None
+    total = _progress_int(progress.get("total"))
     if total <= 0:
         return None
+    return {
+        "total": total,
+        "cache": _progress_int(progress.get("cache")),
+        "processed": _progress_int(progress.get("processed")),
+        "time_ms": _progress_int(progress.get("time_ms")),
+    }
+
+
+def prompt_progress_usage(event: dict[str, Any]) -> dict[str, int] | None:
+    """Prompt-window usage from a llama.cpp prefill progress event."""
+    fields = prompt_progress_fields(event)
+    if not fields:
+        return None
+    total = fields["total"]
     return {
         "prompt_tokens": total,
         "completion_tokens": 0,
@@ -483,15 +501,18 @@ def rewrite_sse_line(
         return line, in_think
     if event.get("prompt_progress") and not _sse_has_text(event):
         usage = prompt_progress_usage(event)
-        if not usage:
+        progress = prompt_progress_fields(event)
+        if not usage or not progress:
             return "", in_think
         # Keep the chat context chip on this request's prompt size while
-        # llama.cpp is still prefilling. Empty role/content deltas stay hidden.
+        # llama.cpp is still prefilling, and keep processed/total so the
+        # console can show the wait. Empty role/content deltas stay hidden.
         payload = {
             "id": event.get("id") or "",
             "object": event.get("object") or "chat.completion.chunk",
             "choices": [{"index": 0, "delta": {}, "finish_reason": None}],
             "usage": usage,
+            "prompt_progress": progress,
         }
         return "data: " + json.dumps(payload), in_think
     choices = event.get("choices")

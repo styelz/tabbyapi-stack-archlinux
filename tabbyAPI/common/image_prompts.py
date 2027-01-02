@@ -766,7 +766,13 @@ def rewrite_comfy_prompt(prompt: str) -> str:
             return _planet_chroma(planet.group(1))
         return _planet_scene(planet.group(1))
 
-    if UI_SHOT.search(body) and not is_logo and not wants_text and not explicit_ui:
+    if (
+        UI_SHOT.search(body)
+        and not prefixed
+        and not is_logo
+        and not wants_text
+        and not explicit_ui
+    ):
         cleaned = _strip_noise(body)
         if len(cleaned) < 8:
             cleaned = "wide atmospheric photograph, rich color, cinematic lighting"

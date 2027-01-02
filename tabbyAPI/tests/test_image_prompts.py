@@ -46,6 +46,24 @@ class ImagePromptRewriteTests(unittest.TestCase):
             wants_qwen_image("qwen-image: website header banner, completed homepage")
         )
 
+    def test_explicit_qwen_prefix_stays_on_qwen_when_prompt_mentions_wireframe(self):
+        prompt = (
+            "qwen-image: whale anatomy diagram with wireframe overlay of "
+            "internal organs"
+        )
+        rewritten = rewrite_comfy_prompt(prompt)
+        self.assertTrue(rewritten.lower().startswith("qwen-image:"))
+        self.assertIn("wireframe", rewritten.lower())
+        self.assertNotIn(SCENE_TAIL.split(",")[0], rewritten)
+        self.assertTrue(wants_qwen_image(prompt))
+        self.assertTrue(wants_qwen_image(rewritten))
+
+    def test_unprefixed_wireframe_still_becomes_flux_scene(self):
+        rewritten = rewrite_comfy_prompt("wireframe of a whale skeleton")
+        self.assertNotIn("qwen-image:", rewritten.lower())
+        self.assertIn(SCENE_TAIL.split(",")[0], rewritten)
+        self.assertFalse(wants_qwen_image(rewritten))
+
     def test_logo_keeps_qwen_and_drops_website(self):
         rewritten = rewrite_comfy_prompt(
             "elegant logo that says Lumina for the website header"

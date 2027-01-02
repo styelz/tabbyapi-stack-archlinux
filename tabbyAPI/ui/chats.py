@@ -188,6 +188,18 @@ def _kept_duplicate_root(old: Any, remaining: list[dict[str, Any]]) -> str:
     return ""
 
 
+def normalize_turn_active(raw: Any, *, mode: str, parent_id: str) -> Optional[dict[str, Any]]:
+    """Keep an in-progress Code turn so a restart can continue from saved tools."""
+    if str(mode or "") != "code" or not str(parent_id or "").strip():
+        return None
+    if not isinstance(raw, dict):
+        return None
+    agent = str(raw.get("agent") or "agent").strip().lower()
+    if agent not in ("agent", "ask", "plan"):
+        agent = "agent"
+    return {"agent": agent, "startedAt": _positive_stamp(raw.get("startedAt"))}
+
+
 def _usage_payload(raw: Any) -> dict[str, Any] | None:
     if not isinstance(raw, dict):
         return None
@@ -381,6 +393,11 @@ def normalize_store(raw: Any) -> dict[str, Any]:
         usage = _usage_payload(item.get("usage"))
         if usage:
             row["usage"] = usage
+        turn_active = normalize_turn_active(
+            item.get("turnActive"), mode=mode, parent_id=parent_id
+        )
+        if turn_active:
+            row["turnActive"] = turn_active
         cleaned.append(row)
     roots = {
         chat["id"]

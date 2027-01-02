@@ -38,6 +38,7 @@ from common.gpu_mode import (
     stop_comfy,
     stop_llama,
     wait_gpu_vram_drain,
+    wait_for_comfy_idle,
     write_mode,
 )
 from common.logger import xlogger
@@ -411,6 +412,8 @@ async def reload_last_llm(name: Optional[str] = None, *, from_job: bool = False)
     started = time.time()
     from_comfy = comfy_up()
     try:
+        if from_job:
+            await asyncio.to_thread(wait_for_comfy_idle)
         await asyncio.to_thread(stop_comfy)
         if profile_backend(profile_name) == "llamacpp":
             await asyncio.to_thread(wait_gpu_vram_drain)
@@ -1762,32 +1765,66 @@ async def _run_mcp_image_job(job: McpImageJob, delay: float) -> None:
                         continue
                     item.status = "running"
                     _signal(job)
-                    render_started = time.time()
-                    paths = await _render_specs(
-                        [
-                            {
-                                "prompt": item.prompt,
-                                "size": item.size,
-                                "seed": item.seed,
-                                "count": item.count,
-                                "source_image": item.source_image or None,
-                                "denoise": item.denoise,
-                                "seconds": item.seconds,
-                                "modality": item.modality,
-                            }
-                        ],
-                        owner=job.owner or None,
-                    )
-                    if index == 0 and not comfy_was_up:
-                        _record_first_render(item, time.time() - render_started)
-                    item.urls = [
-                        public_image_url(path.name, api_base=job.api_base, bust=False)
-                        for path in paths
-                    ]
-                    job.urls.extend(item.urls)
-                    item.status = "done"
+                    try:
+                        render_started = time.time()
+                        paths = await _render_specs(
+                            [
+                                {
+                                    "prompt": item.prompt,
+                                    "size": item.size,
+                                    "seed": item.seed,
+                                    "count": item.count,
+                                    "source_image": item.source_image or None,
+                                    "denoise": item.denoise,
+                                    "seconds": item.seconds,
+                                    "modality": item.modality,
+                                }
+                            ],
+                            owner=job.owner or None,
+                        )
+                        if not paths:
+                            raise RuntimeError(
+                                "ComfyUI finished but produced no media"
+                            )
+                        if index == 0 and not comfy_was_up:
+                            _record_first_render(item, time.time() - render_started)
+                        item.urls = [
+                            public_image_url(
+                                path.name, api_base=job.api_base, bust=False
+                            )
+                            for path in paths
+                        ]
+                        job.urls.extend(item.urls)
+                        item.status = "done"
+                        item.error = ""
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        item.status = "error"
+                        item.error = str(exc) or "Image generation failed."
+                        xlogger.warning(
+                            f"Image dest {item.output_path} failed in job {job.id}: "
+                            f"{item.error}"
+                        )
                     index += 1
                     _signal(job)
+                failed_items = [
+                    row for row in job.items if row.status == "error"
+                ]
+                done_items = [
+                    row
+                    for row in job.items
+                    if row.status == "done" and row.urls
+                ]
+                if failed_items:
+                    job.error = "; ".join(
+                        f"{row.output_path}: {row.error or 'Image generation failed.'}"
+                        for row in failed_items
+                    )
+                    if not done_items:
+                        render_failed = True
+                        _signal(job)
+                        raise RuntimeError(job.error)
             except Exception as exc:
                 render_failed = True
                 _mark_job_items_failed(job, str(exc))

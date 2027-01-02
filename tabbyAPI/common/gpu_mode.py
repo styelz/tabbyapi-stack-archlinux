@@ -1218,7 +1218,7 @@ def upload_input_image(path: Path) -> str:
     return f"{sub}/{name}" if sub else str(name)
 
 
-def _first_media_ref(history_item: dict) -> dict:
+def _media_ref_if_ready(history_item: dict) -> Optional[dict]:
     outputs = history_item.get("outputs") or {}
     keys = ("images", "gifs", "audio", "videos")
     for node_out in outputs.values():
@@ -1231,7 +1231,14 @@ def _first_media_ref(history_item: dict) -> dict:
         files = node_out.get("files") or []
         if files and isinstance(files[0], dict) and files[0].get("filename"):
             return files[0]
-    raise RuntimeError("ComfyUI finished but produced no media")
+    return None
+
+
+def _first_media_ref(history_item: dict) -> dict:
+    ref = _media_ref_if_ready(history_item)
+    if ref is None:
+        raise RuntimeError("ComfyUI finished but produced no media")
+    return ref
 
 
 def _first_image_ref(history_item: dict) -> dict:
@@ -1287,6 +1294,59 @@ def _suffix_from_ref(file_ref: dict, default: str) -> str:
     return default
 
 
+def _comfy_prompt_active(prompt_id: str) -> Optional[bool]:
+    """True when Comfy still has this prompt queued or running.
+
+    None means the queue could not be read. Callers must keep waiting.
+    """
+    try:
+        queue = request_json("GET", f"{COMFY_URL}/queue", timeout=10)
+    except (URLError, HTTPError, TimeoutError, OSError, json.JSONDecodeError, TypeError, ValueError):
+        return None
+    if not isinstance(queue, dict):
+        return None
+    wanted = str(prompt_id)
+    for key in ("queue_running", "queue_pending"):
+        for item in queue.get(key) or []:
+            if isinstance(item, (list, tuple)) and len(item) > 1 and str(item[1]) == wanted:
+                return True
+            if isinstance(item, dict) and str(
+                item.get("prompt_id") or item.get("id") or ""
+            ) == wanted:
+                return True
+    return False
+
+
+def wait_for_comfy_idle(timeout: float = 1200) -> None:
+    """Block while Comfy still has a queued or running prompt."""
+    deadline = time.time() + max(0.0, float(timeout))
+    while time.time() < deadline:
+        if not comfy_up():
+            return
+        try:
+            queue = request_json("GET", f"{COMFY_URL}/queue", timeout=10)
+        except (URLError, HTTPError, TimeoutError, OSError, json.JSONDecodeError, TypeError, ValueError):
+            time.sleep(0.5)
+            continue
+        if not isinstance(queue, dict):
+            time.sleep(0.5)
+            continue
+        running = queue.get("queue_running") or []
+        pending = queue.get("queue_pending") or []
+        if not running and not pending:
+            return
+        time.sleep(0.5)
+
+
+def _history_item_for_prompt(history: Any, prompt_id: str) -> Optional[dict]:
+    if not isinstance(history, dict):
+        return None
+    item = history.get(prompt_id)
+    if isinstance(item, dict):
+        return item
+    return None
+
+
 def _run_comfy_graph(graph: dict, timeout: float, default_suffix: str = ".png") -> tuple[bytes, str]:
     if not comfy_up():
         raise RuntimeError(f"ComfyUI is not running at {COMFY_HOST}:{COMFY_PORT}")
@@ -1304,24 +1364,26 @@ def _run_comfy_graph(graph: dict, timeout: float, default_suffix: str = ".png") 
             time.sleep(0.5)
             continue
         except HTTPError:
-            raise
-        except URLError as exc:
-            if not _is_http_timeout(exc):
-                raise
+            # Flux/Qwen checkpoint loads can make Comfy's HTTP briefly fail.
             time.sleep(0.5)
             continue
-        if isinstance(history, dict) and prompt_id in history:
-            item = history[prompt_id]
-            status = item.get("status") or {}
-            if status.get("status_str") == "error":
-                raise RuntimeError(f"ComfyUI job failed: {status}")
-            if item.get("outputs") or status.get("completed"):
-                ref = _first_media_ref(item)
+        except URLError:
+            time.sleep(0.5)
+            continue
+        item = _history_item_for_prompt(history, prompt_id)
+        if item:
+            ref = _media_ref_if_ready(item)
+            if ref:
                 raw = fetch_comfy_file(ref)
                 suffix = _suffix_from_ref(ref, default_suffix)
                 if suffix == ".png":
                     raw = strip_png_text(raw)
                 return raw, suffix
+            status = item.get("status") or {}
+            active = _comfy_prompt_active(prompt_id)
+            if status.get("status_str") == "error" and active is False:
+                raise RuntimeError(f"ComfyUI job failed: {status}")
+            # completed/success with no file yet, or still initializing: keep waiting
         time.sleep(0.5)
     interrupt_comfy()
     raise TimeoutError(f"ComfyUI job {prompt_id} timed out after {timeout:.0f}s")
