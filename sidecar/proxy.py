@@ -254,8 +254,15 @@ async def forward_llm_chat(
             if allow_readonly:
                 chat_kwargs["allow_readonly"] = True
         result = await forward_chat(raw, **chat_kwargs)
-    if llama and isinstance(result, StreamingResponse):
-        return _rewrite_llama_stream(result)
+    if llama:
+        try:
+            from common.live_decode import note_chat_turn
+
+            note_chat_turn(payload)
+        except Exception:
+            pass
+        if isinstance(result, StreamingResponse):
+            return _rewrite_llama_stream(result)
     return result
 
 

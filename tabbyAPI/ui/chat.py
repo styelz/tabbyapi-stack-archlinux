@@ -411,6 +411,17 @@ async def run_console_chat(request: Request, body: dict[str, Any], username: str
     switched = handle_if_requested(data, api_base=api_base, defer_switch=True)
     if switched is not None:
         return switched
+    try:
+        from common.live_decode import arm_chat_turn
+        from common.phrase_switch import gpu_is_llama
+
+        arm_chat_turn(
+            data,
+            f"ui:{id(request)}",
+            prefill=not gpu_is_llama(),
+        )
+    except Exception:
+        pass
     from common.safe_mode import apply_safe_mode_request, wrap_safe_mode_result
 
     if not code:

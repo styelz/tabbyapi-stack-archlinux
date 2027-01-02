@@ -116,6 +116,14 @@ def _int_ge0(value: Any, default: int = 0) -> int:
     return 0 if number < 0 else number
 
 
+def _avg_tok_s(value: Any) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    return 0.0 if number < 0 else round(number, 2)
+
+
 def _optional_int(value: Any) -> int | None:
     if value is None or value == "":
         return None
@@ -161,6 +169,11 @@ def sanitize_status(raw: dict[str, Any]) -> dict[str, Any]:
         "run_tokens": _int_ge0(
             raw.get("run_tokens") if raw.get("run_tokens") is not None else raw.get("tokens")
         ),
+        "steps": _int_ge0(raw.get("steps")),
+        "run_elapsed_s": _int_ge0(raw.get("run_elapsed_s")),
+        "step_elapsed_s": _int_ge0(raw.get("step_elapsed_s")),
+        "avg_tok_s": _avg_tok_s(raw.get("avg_tok_s")),
+        "run_open": bool(raw.get("run_open")),
         "image_n": _optional_int(raw.get("image_n")),
         "image_of": _optional_int(raw.get("image_of")),
         "image_file": _safe_image_file(raw.get("image_file")),
@@ -322,7 +335,16 @@ def _compose_weather(
 ) -> dict[str, Any]:
     image_n, image_of, image_phase, image_file, image_what = _image_progress(job)
     tokens = 0
-    run_tokens = 0
+    run_tokens = _int_ge0(decode.get("run_tokens"))
+    steps = _int_ge0(decode.get("steps"))
+    run_elapsed_s = _int_ge0(decode.get("run_elapsed_s"))
+    step_elapsed_s = _int_ge0(decode.get("step_elapsed_s"))
+    avg_tok_s = 0.0
+    try:
+        avg_tok_s = float(decode.get("avg_tok_s") or 0.0)
+    except (TypeError, ValueError):
+        avg_tok_s = 0.0
+    run_open = bool(decode.get("run_open"))
     stage = "idle"
     kind = queue.get("kind")
     busy = bool(queue.get("busy") or queue.get("live"))
@@ -373,6 +395,11 @@ def _compose_weather(
     return {
         "tokens": tokens,
         "run_tokens": max(run_tokens, tokens),
+        "steps": steps,
+        "run_elapsed_s": run_elapsed_s,
+        "step_elapsed_s": step_elapsed_s,
+        "avg_tok_s": avg_tok_s,
+        "run_open": run_open,
         "stage": stage,
         "image_n": image_n,
         "image_of": image_of,
@@ -467,6 +494,30 @@ async def saver_state() -> dict[str, Any]:
     ensure_gpu_cache()
     job = active_mcp_image_job()
     decode = decode_snapshot()
+    try:
+        from common.live_decode import read_live_file
+
+        live = read_live_file()
+    except Exception:
+        live = None
+    if isinstance(live, dict):
+        decode = dict(decode)
+        decode["run_tokens"] = max(
+            _int_ge0(decode.get("run_tokens")),
+            _int_ge0(live.get("run_tokens")),
+        )
+        decode["steps"] = max(_int_ge0(decode.get("steps")), _int_ge0(live.get("steps")))
+        decode["run_elapsed_s"] = max(
+            _int_ge0(decode.get("run_elapsed_s")),
+            _int_ge0(live.get("run_elapsed_s")),
+        )
+        if live.get("run_open"):
+            decode["run_open"] = True
+        if live.get("avg_tok_s") and not decode.get("avg_tok_s"):
+            decode["avg_tok_s"] = live.get("avg_tok_s")
+        if live.get("step_elapsed_s") and not decode.get("step_elapsed_s"):
+            decode["step_elapsed_s"] = live.get("step_elapsed_s")
+    run_src = dict(decode)
     if gpu_mode == "llama":
         from common.llama_live import snapshot as llama_decode_snapshot
 
@@ -478,6 +529,14 @@ async def saver_state() -> dict[str, Any]:
             or str(decode.get("stage") or "idle") not in {"prefill", "decode"}
         ):
             decode = slots
+            decode = dict(decode)
+            decode["run_tokens"] = max(
+                _int_ge0(decode.get("run_tokens")),
+                _int_ge0(run_src.get("run_tokens")),
+            )
+            for key in ("steps", "run_elapsed_s", "step_elapsed_s", "avg_tok_s", "run_open"):
+                if run_src.get(key) is not None:
+                    decode[key] = run_src.get(key)
     weather = _compose_weather(
         switching=switching,
         restarting=restarting,
@@ -531,6 +590,11 @@ async def saver_state() -> dict[str, Any]:
             "stack_queue": queue,
             "tokens": weather["tokens"],
             "run_tokens": weather.get("run_tokens") or weather["tokens"],
+            "steps": weather.get("steps") or run_src.get("steps"),
+            "run_elapsed_s": weather.get("run_elapsed_s") or run_src.get("run_elapsed_s"),
+            "step_elapsed_s": weather.get("step_elapsed_s") or run_src.get("step_elapsed_s"),
+            "avg_tok_s": weather.get("avg_tok_s") or run_src.get("avg_tok_s"),
+            "run_open": bool(weather.get("run_open") or run_src.get("run_open")),
             "stage": weather["stage"],
             "image_n": weather["image_n"],
             "image_of": weather["image_of"],

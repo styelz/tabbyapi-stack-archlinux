@@ -955,32 +955,57 @@ _CHAT_RUN_PHASES = frozenset({"thinking", "using tools", "in use"})
 _RUN_GAP_S = 12.0
 
 
-def fmt_run_clock(run_s: float, step_s: float = 0.0) -> str:
-    """Whole-run clock, plus this generate when it is clearly a later step."""
+def fmt_run_clock(
+    run_s: float,
+    step_s: float = 0.0,
+    think_s: float = 0.0,
+    steps: int = 0,
+) -> str:
+    """Whole-run clock, plus thinking/step timers and how many steps have run."""
     run = _fmt_runtime(run_s)
     try:
         step = float(step_s or 0.0)
+        think = float(think_s or 0.0)
         whole = float(run_s or 0.0)
+        n_steps = max(0, int(steps or 0))
     except (TypeError, ValueError):
         return run
+    parts = [run]
+    if think >= 1.0 and whole >= think + 1.5:
+        parts.append(f"think {_fmt_runtime(think)}")
     if step >= 1.0 and whole >= step + 1.5:
-        return f"{run}  step {_fmt_runtime(step)}"
-    return run
+        parts.append(f"step {_fmt_runtime(step)}")
+    if n_steps == 1:
+        parts.append("1 step")
+    elif n_steps > 1:
+        parts.append(f"{n_steps} steps")
+    return "  ".join(parts)
 
 
-def tok_hud_line(run_tokens: int, step_tokens: int, rate: float) -> str:
-    """Run total + tok/s, and this step when it is not the whole run."""
+def tok_hud_line(
+    run_tokens: int,
+    step_tokens: int,
+    rate: float,
+    avg_rate: float = 0.0,
+) -> str:
+    """Run total + tok/s, average tok/s, and this step when it is not the whole run."""
     run = max(0, int(run_tokens or 0))
     step = max(0, int(step_tokens or 0))
-    if run <= 0 and step <= 0 and rate < 0.5:
+    try:
+        avg = float(avg_rate or 0.0)
+    except (TypeError, ValueError):
+        avg = 0.0
+    if run <= 0 and step <= 0 and rate < 0.5 and avg < 0.5:
         return ""
     shown = max(run, step)
+    bits: list[str] = []
+    if shown > 0:
+        bits.append(f"{shown} tok")
     if rate >= 0.5:
-        line = f"{shown} tok   {int(round(rate))}/s"
-    elif shown > 0:
-        line = f"{shown} tok"
-    else:
-        line = ""
+        bits.append(f"{int(round(rate))}/s")
+    if avg >= 0.5:
+        bits.append(f"avg {int(round(avg))}/s")
+    line = "   ".join(bits)
     if line and step > 0 and shown > step + 2:
         line = f"{line}   step {step}"
     return line
@@ -1488,6 +1513,32 @@ def overlay_saver_live(
         run_tokens = 0
     if run_tokens > 0:
         out["run_tokens"] = run_tokens
+    try:
+        steps = int(live.get("steps") or 0)
+    except (TypeError, ValueError):
+        steps = 0
+    if steps > 0:
+        out["steps"] = steps
+    try:
+        run_elapsed = int(live.get("run_elapsed_s") or 0)
+    except (TypeError, ValueError):
+        run_elapsed = 0
+    if run_elapsed > 0:
+        out["run_elapsed_s"] = run_elapsed
+    try:
+        step_elapsed = int(live.get("step_elapsed_s") or 0)
+    except (TypeError, ValueError):
+        step_elapsed = 0
+    if step_elapsed > 0:
+        out["step_elapsed_s"] = step_elapsed
+    try:
+        avg = float(live.get("avg_tok_s") or 0.0)
+    except (TypeError, ValueError):
+        avg = 0.0
+    if avg > 0.0:
+        out["avg_tok_s"] = avg
+    if live.get("run_open"):
+        out["run_open"] = True
     return out
 
 
@@ -1560,7 +1611,12 @@ class SceneFollow:
         self._run_bank = 0.0
         self._run_t0 = 0.0
         self._step_t0 = 0.0
+        self._think_t0 = 0.0
         self._last_chat = 0.0
+        self.steps = 0
+        self.avg_tok_s = 0.0
+        self.run_elapsed_s = 0.0
+        self.think_s = 0.0
         self.stage = "idle"
         self.has_gpu = False
         self.has_cpu = False
@@ -1677,16 +1733,49 @@ class SceneFollow:
         self.connected = bool(target.get("connected"))
         dest_tokens = max(0.0, float(target.get("tokens") or 0.0))
         dest_run = max(0.0, float(target.get("run_tokens") or dest_tokens))
+        dest_steps = max(0, int(float(target.get("steps") or 0)))
+        dest_run_elapsed = max(0.0, float(target.get("run_elapsed_s") or 0.0))
+        dest_step_elapsed = max(0.0, float(target.get("step_elapsed_s") or 0.0))
+        api_reports_run = (
+            bool(target.get("run_open")) or dest_run_elapsed > 0.5 or dest_steps > 0
+        )
+        run_open = api_reports_run
         stage_now = str(target.get("stage") or self.stage or "idle")
+        new_api_run = (
+            api_reports_run
+            and dest_steps <= 1
+            and dest_run_elapsed <= 1.5
+            and self.run_elapsed_s >= dest_run_elapsed + 2.0
+            and self._run_t0 > 0.0
+        )
         if dest_tokens + 1.0 < self.tokens:
             self._run_bank += self.tokens
             self.tokens = dest_tokens
             self._step_t0 = now
+            if dest_steps <= 0:
+                self.steps = max(1, self.steps) + 1
         else:
             self.tokens = dest_tokens
-        if dest_run + 1.0 < self.run_tokens and dest_run <= dest_tokens + 1.0:
+        if new_api_run:
+            self._run_bank = 0.0
+            self.run_tokens = dest_run
+            self._run_t0 = now - dest_run_elapsed if dest_run_elapsed > 0.0 else now
+            self._step_t0 = now - dest_step_elapsed if dest_step_elapsed > 0.0 else now
+        elif dest_run + 1.0 < self.run_tokens and dest_run <= dest_tokens + 1.0 and not run_open:
             dest_run = max(dest_run, self._run_bank + dest_tokens)
-        self.run_tokens = max(dest_run, self._run_bank + dest_tokens)
+        if not new_api_run:
+            self.run_tokens = max(dest_run, self._run_bank + dest_tokens)
+        if dest_steps > 0:
+            self.steps = dest_steps if new_api_run else max(self.steps, dest_steps)
+        if dest_run_elapsed > 0.0:
+            local_run = (now - self._run_t0) if self._run_t0 > 0.0 else 0.0
+            if self._run_t0 <= 0.0 or dest_run_elapsed > local_run + 1.5 or new_api_run:
+                self._run_t0 = now - dest_run_elapsed
+            self.run_elapsed_s = max(dest_run_elapsed, now - self._run_t0)
+        if dest_step_elapsed > 0.0 and (
+            self._step_t0 <= 0.0 or dest_step_elapsed + 1.5 < (now - self._step_t0)
+        ):
+            self._step_t0 = now - dest_step_elapsed
         if stage_now == "decode" and dest_tokens > 0.0:
             step_s = max(0.08, now - self._step_t0) if self._step_t0 else dt
             inst = min(120.0, dest_tokens / step_s)
@@ -1758,14 +1847,30 @@ class SceneFollow:
                 self._run_t0 = now
             if self._step_t0 <= 0.0:
                 self._step_t0 = now
+            if self.steps <= 0:
+                self.steps = 1
+        elif run_open:
+            # Tool waits can outlast the old 12s gap. Keep the run clock while
+            # the API still considers this chat open.
+            self._last_chat = now
         elif self._last_chat > 0.0 and (now - self._last_chat) > _RUN_GAP_S:
             self._run_t0 = 0.0
             self._step_t0 = 0.0
+            self._think_t0 = 0.0
             self._run_bank = 0.0
             self.run_tokens = 0.0
             self.tokens = 0.0
             self.token_rate = 0.0
+            self.steps = 0
+            self.avg_tok_s = 0.0
+            self.run_elapsed_s = 0.0
+            self.think_s = 0.0
             self._last_chat = 0.0
+        if self.phase == "thinking":
+            if self._think_t0 <= 0.0:
+                self._think_t0 = now
+        else:
+            self._think_t0 = 0.0
         if self.phase != self.task_name:
             same_run = self.task_name in _CHAT_RUN_PHASES and chat_run
             same_down = {self.task_name, self.phase} <= {
@@ -1777,25 +1882,41 @@ class SceneFollow:
                 self._task_t0 = now
             if same_run:
                 self._step_t0 = now
-        self.runtime_s = max(0.0, now - self._run_t0) if chat_run and self._run_t0 else (
+        self.runtime_s = max(0.0, now - self._run_t0) if (chat_run or run_open) and self._run_t0 else (
             max(0.0, now - self._task_t0) if self._task_t0 else 0.0
         )
+        if dest_run_elapsed > 0.0:
+            self.runtime_s = max(self.runtime_s, dest_run_elapsed)
+        self.run_elapsed_s = self.runtime_s if (chat_run or run_open) else 0.0
         step_s = max(0.0, now - self._step_t0) if chat_run and self._step_t0 else 0.0
+        if dest_step_elapsed > 0.0 and chat_run:
+            step_s = max(step_s, dest_step_elapsed)
+        think_s = max(0.0, now - self._think_t0) if self.phase == "thinking" and self._think_t0 else 0.0
+        self.think_s = think_s
+        try:
+            dest_avg = float(target.get("avg_tok_s") or 0.0)
+        except (TypeError, ValueError):
+            dest_avg = 0.0
+        if dest_avg >= 0.5:
+            self.avg_tok_s = dest_avg
+        elif self.runtime_s >= 0.5 and self.run_tokens > 0.0:
+            self.avg_tok_s = self.run_tokens / self.runtime_s
         show_clock = dest == "down" or self.phase not in {"idle", "stirring", "settling"}
         if show_clock:
             clock_s = self.runtime_s if down else (
                 self.elapsed_s if self.elapsed_s > 0.5 else self.runtime_s
             )
             if chat_run and self._run_t0:
-                clock_s = max(clock_s, now - self._run_t0)
+                clock_s = max(clock_s, now - self._run_t0, self.runtime_s)
             runtime = (
-                fmt_run_clock(clock_s, step_s)
+                fmt_run_clock(clock_s, step_s, think_s, self.steps)
                 if chat_run
                 else _fmt_runtime(clock_s)
             )
         else:
             runtime = ""
             step_s = 0.0
+            think_s = 0.0
         return {
             "phase": self.phase,
             "palette": self.palette,
@@ -1821,6 +1942,10 @@ class SceneFollow:
             "token_rate": self.token_rate,
             "run_tokens": self.run_tokens,
             "step_s": step_s,
+            "think_s": think_s,
+            "steps": self.steps,
+            "avg_tok_s": self.avg_tok_s,
+            "run_elapsed_s": self.run_elapsed_s,
             "stage": self.stage,
             "has_gpu": self.has_gpu,
             "has_cpu": self.has_cpu,
@@ -1992,6 +2117,11 @@ def scene_from_state(
             _num(data.get("run_tokens")) if data.get("run_tokens") is not None else tokens,
             tokens,
         ),
+        "steps": int(_num(data.get("steps"))),
+        "run_elapsed_s": 0.0 if down else _num(data.get("run_elapsed_s")),
+        "step_elapsed_s": 0.0 if down else _num(data.get("step_elapsed_s")),
+        "avg_tok_s": 0.0 if down else _num(data.get("avg_tok_s")),
+        "run_open": bool(data.get("run_open")) and not down,
         "stage": stage or ("idle" if not live else "decode"),
         "image_n": image_n,
         "image_of": image_of,
@@ -3937,7 +4067,11 @@ def draw_hud(
         stage in {"prefill", "decode", "tool"}
         or str(scene.get("phase") or "") in _CHAT_RUN_PHASES
     ):
-        tok_line = tok_hud_line(run_tok, step_tok, rate)
+        try:
+            avg_rate = float(scene.get("avg_tok_s") or 0.0)
+        except (TypeError, ValueError):
+            avg_rate = 0.0
+        tok_line = tok_hud_line(run_tok, step_tok, rate, avg_rate)
 
     if down:
         phase_color = DOWN_TEXT

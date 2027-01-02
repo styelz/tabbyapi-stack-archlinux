@@ -15,11 +15,73 @@ _request_id: str | None = None
 _tokens: int = 0
 _run_tokens: int = 0
 _run_started: float = 0.0
+_step_started: float = 0.0
+_steps: int = 0
 _last_active: float = 0.0
+_continue_run: bool | None = None
+_side_generate: bool = False
 _stage: str = "idle"
 _last_write = 0.0
 LIVE_PATH = Path(__file__).resolve().parents[1] / "saver-live.json"
 _RUN_GAP_S = 12.0
+
+
+def _message_role(item: Any) -> str:
+    if isinstance(item, dict):
+        return str(item.get("role") or "").strip().lower()
+    return str(getattr(item, "role", "") or "").strip().lower()
+
+
+def messages_continue_run(messages: Any) -> bool:
+    """True when this generate is a tool-result follow-up in the same chat."""
+    if not isinstance(messages, list):
+        return False
+    for item in reversed(messages):
+        role = _message_role(item)
+        if role in {"", "system", "developer"}:
+            continue
+        return role in {"tool", "function"}
+    return False
+
+
+def is_side_generate(data: Any) -> bool:
+    """Classify / mixed-plan JSON calls are not a chat step."""
+    schema = None
+    messages: Any = None
+    if isinstance(data, dict):
+        schema = data.get("json_schema")
+        messages = data.get("messages")
+    else:
+        schema = getattr(data, "json_schema", None)
+        messages = getattr(data, "messages", None)
+    if not schema:
+        return False
+    return isinstance(messages, list) and len(messages) <= 2
+
+
+def note_turn(*, continue_run: bool) -> None:
+    """Mark whether the next prefill continues this chat or starts a new run."""
+    global _continue_run
+    with _lock:
+        _continue_run = bool(continue_run)
+
+
+def note_chat_turn(data: Any) -> None:
+    """Record a real chat generate. Side classify calls leave the run alone."""
+    global _side_generate
+    if is_side_generate(data):
+        with _lock:
+            _side_generate = True
+        return
+    messages = data.get("messages") if isinstance(data, dict) else getattr(data, "messages", None)
+    note_turn(continue_run=messages_continue_run(messages))
+
+
+def arm_chat_turn(data: Any, request_id: str, *, prefill: bool = True) -> None:
+    """Sidecar/UI entry: mark the turn, and start a step when this process owns prefill."""
+    note_chat_turn(data)
+    if prefill:
+        note_prefill(request_id)
 
 
 def is_generate_post(method: str, path: str) -> bool:
@@ -45,20 +107,60 @@ def _idle_locked() -> None:
     _stage = "idle"
 
 
+def _start_run_locked(now: float) -> None:
+    global _run_tokens, _run_started, _step_started, _steps, _tokens
+    _run_tokens = 0
+    _run_started = now
+    _step_started = now
+    _steps = 0
+    _tokens = 0
+
+
 def _touch_run_locked(now: float, *, new_step: bool) -> None:
     """Keep one token/time total across tool-call generates in the same run."""
-    global _run_tokens, _run_started, _tokens, _last_active
-    if _run_started > 0.0 and _last_active > 0.0 and (now - _last_active) > _RUN_GAP_S:
-        _run_tokens = 0
-        _run_started = now
-        _tokens = 0
+    global _run_tokens, _run_started, _step_started, _steps, _tokens, _last_active
+    global _continue_run
+    continue_flag = _continue_run
+    if new_step:
+        _continue_run = None
+    if continue_flag is False:
+        if new_step or _run_started <= 0.0:
+            _start_run_locked(now)
+    elif continue_flag is True:
+        if _run_started <= 0.0:
+            _start_run_locked(now)
+        elif new_step and _tokens > 0:
+            _run_tokens += _tokens
+            _tokens = 0
+        if new_step:
+            _step_started = now
+    elif _run_started > 0.0 and _last_active > 0.0 and (now - _last_active) > _RUN_GAP_S:
+        _start_run_locked(now)
     elif _run_started <= 0.0:
-        _run_started = now
-        _run_tokens = 0
+        _start_run_locked(now)
     elif new_step and _tokens > 0:
         _run_tokens += _tokens
         _tokens = 0
+        _step_started = now
+    elif new_step:
+        _step_started = now
+    if new_step:
+        _steps += 1
+        if _step_started <= 0.0:
+            _step_started = now
     _last_active = now
+
+
+def _run_elapsed_locked(now: float) -> float:
+    if _run_started <= 0.0:
+        return 0.0
+    return max(0.0, now - _run_started)
+
+
+def _step_elapsed_locked(now: float) -> float:
+    if _step_started <= 0.0:
+        return 0.0
+    return max(0.0, now - _step_started)
 
 
 def _snapshot_locked() -> dict[str, Any]:
@@ -67,11 +169,20 @@ def _snapshot_locked() -> dict[str, Any]:
         stage = "prefill"
     busy = bool(_holders) or stage != "idle"
     step = int(_tokens)
+    run_tokens = int(_run_tokens) + step
+    now = time.monotonic()
+    run_elapsed = _run_elapsed_locked(now)
+    avg = (run_tokens / run_elapsed) if run_elapsed >= 0.5 and run_tokens > 0 else 0.0
     return {
         "busy": busy,
         "tokens": step,
-        "run_tokens": int(_run_tokens) + step,
+        "run_tokens": run_tokens,
         "stage": stage,
+        "steps": int(_steps),
+        "run_elapsed_s": int(run_elapsed),
+        "step_elapsed_s": int(_step_elapsed_locked(now)),
+        "avg_tok_s": round(avg, 2),
+        "run_open": _run_started > 0.0,
     }
 
 
@@ -134,9 +245,14 @@ def note_prefill(request_id: str) -> None:
     rid = str(request_id or "").strip()
     if not rid:
         return
+    side = rid.startswith("mixed-plan-")
     with _lock:
-        global _request_id, _tokens, _stage
-        _touch_run_locked(time.monotonic(), new_step=True)
+        global _request_id, _tokens, _stage, _side_generate
+        if _side_generate:
+            side = True
+            _side_generate = False
+        if not side:
+            _touch_run_locked(time.monotonic(), new_step=True)
         _holders.add(rid)
         _request_id = rid
         _tokens = 0
@@ -158,7 +274,8 @@ def note_decode(request_id: str, tokens: int) -> None:
         global _request_id, _tokens, _stage
         if _request_id and _request_id != rid:
             return
-        _touch_run_locked(time.monotonic(), new_step=False)
+        if not rid.startswith("mixed-plan-") and not _side_generate:
+            _touch_run_locked(time.monotonic(), new_step=False)
         _holders.add(rid)
         _request_id = rid
         _tokens = count
@@ -281,6 +398,32 @@ def overlay_live_file(
         run_tokens = 0
     if run_tokens > 0:
         out["run_tokens"] = run_tokens
+    try:
+        steps = int(live.get("steps") or 0)
+    except (TypeError, ValueError):
+        steps = 0
+    if steps > 0:
+        out["steps"] = steps
+    try:
+        run_elapsed = int(live.get("run_elapsed_s") or 0)
+    except (TypeError, ValueError):
+        run_elapsed = 0
+    if run_elapsed > 0:
+        out["run_elapsed_s"] = run_elapsed
+    try:
+        step_elapsed = int(live.get("step_elapsed_s") or 0)
+    except (TypeError, ValueError):
+        step_elapsed = 0
+    if step_elapsed > 0:
+        out["step_elapsed_s"] = step_elapsed
+    try:
+        avg = float(live.get("avg_tok_s") or 0.0)
+    except (TypeError, ValueError):
+        avg = 0.0
+    if avg > 0.0:
+        out["avg_tok_s"] = avg
+    if live.get("run_open"):
+        out["run_open"] = True
     return out
 
 
@@ -296,12 +439,17 @@ def _http_status_idle(payload: dict[str, Any] | None) -> bool:
 
 
 def reset_for_tests() -> None:
-    global _run_tokens, _run_started, _last_active
+    global _run_tokens, _run_started, _step_started, _steps, _last_active, _continue_run
+    global _side_generate
     with _lock:
         _holders.clear()
         _run_tokens = 0
         _run_started = 0.0
+        _step_started = 0.0
+        _steps = 0
         _last_active = 0.0
+        _continue_run = None
+        _side_generate = False
         _idle_locked()
     try:
         LIVE_PATH.unlink(missing_ok=True)

@@ -952,6 +952,13 @@ async def stream_generate_chat_completion(
             },
         )
 
+        try:
+            from common.live_decode import note_chat_turn
+
+            note_chat_turn(data)
+        except Exception:
+            pass
+
         # Determine if we're streaming content or reasoning_content to start with
         start_in_reasoning_mode = _resolve_start_in_reasoning(prompt, data)
 
@@ -1070,6 +1077,13 @@ async def generate_chat_completion(
                 "model_path": str(model_path),
             },
         )
+
+        try:
+            from common.live_decode import note_chat_turn
+
+            note_chat_turn(data)
+        except Exception:
+            pass
 
         # Determine if we're generating content or reasoning_content to start with
         start_in_reasoning_mode = _resolve_start_in_reasoning(prompt, data)

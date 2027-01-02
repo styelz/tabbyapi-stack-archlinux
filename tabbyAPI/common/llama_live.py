@@ -122,7 +122,20 @@ def snapshot() -> dict[str, Any]:
         return dict(_IDLE)
     tokens = _int_ge0(weather.get("tokens"))
     task = weather.get("task_id")
-    if _run_active > 0.0 and now - _run_active > _RUN_GAP_S:
+    continue_run = False
+    live_run = {}
+    try:
+        from common.live_decode import snapshot as decode_snapshot
+
+        live_run = decode_snapshot()
+        continue_run = bool(live_run.get("run_open"))
+    except Exception:
+        live_run = {}
+    if (
+        not continue_run
+        and _run_active > 0.0
+        and now - _run_active > _RUN_GAP_S
+    ):
         _run_tokens = 0
         _run_step = 0
         _run_task = None
@@ -132,5 +145,8 @@ def snapshot() -> dict[str, Any]:
     _run_task = task
     _run_step = tokens
     _run_active = now
-    weather["run_tokens"] = _run_tokens + tokens
+    weather["run_tokens"] = max(_run_tokens + tokens, _int_ge0(live_run.get("run_tokens")))
+    for key in ("steps", "run_elapsed_s", "step_elapsed_s", "avg_tok_s", "run_open"):
+        if live_run.get(key) is not None:
+            weather[key] = live_run.get(key)
     return weather

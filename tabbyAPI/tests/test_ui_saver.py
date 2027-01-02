@@ -141,6 +141,10 @@ class SaverSanitizeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["stage"], "decode")
         self.assertEqual(payload["waiters"], 2)
         self.assertEqual(payload["elapsed_s"], 9)
+        self.assertEqual(payload["steps"], 0)
+        self.assertEqual(payload["run_elapsed_s"], 0)
+        self.assertEqual(payload["avg_tok_s"], 0.0)
+        self.assertFalse(payload["run_open"])
         self.assertIsNone(payload["typical_s"])
         self.assertEqual(payload["image_n"], None)
         self.assertEqual(payload["image_of"], None)
@@ -2462,8 +2466,17 @@ class SaverKioskSceneTests(unittest.TestCase):
             self.kiosk.tok_hud_line(1962, 120, 42.0),
             "1962 tok   42/s   step 120",
         )
+        self.assertEqual(
+            self.kiosk.tok_hud_line(1962, 120, 42.0, 31.0),
+            "1962 tok   42/s   avg 31/s   step 120",
+        )
         self.assertEqual(self.kiosk.fmt_run_clock(84, 8), "1:24  step 0:08")
         self.assertEqual(self.kiosk.fmt_run_clock(8, 8), "0:08")
+        self.assertEqual(
+            self.kiosk.fmt_run_clock(84, 8, 20, 3),
+            "1:24  think 0:20  step 0:08  3 steps",
+        )
+        self.assertEqual(self.kiosk.fmt_run_clock(8, 8, 8, 1), "0:08  1 step")
 
     def test_hud_shows_typical_switch(self):
         scene = self.kiosk.scene_from_state(
@@ -2579,7 +2592,7 @@ class SaverKioskSceneTests(unittest.TestCase):
         for _step in range(40):
             scene = follow.tick(hot, 0.04, 10.0 + 0.04 * (_step + 1))
         self.assertEqual(scene["phase"], "thinking")
-        self.assertEqual(scene["runtime"], "0:40")
+        self.assertTrue(str(scene["runtime"]).startswith("0:40"))
 
     def test_follow_keeps_run_clock_across_tool_steps(self):
         follow = self.kiosk.SceneFollow()
@@ -2640,6 +2653,70 @@ class SaverKioskSceneTests(unittest.TestCase):
         self.assertIn("step", scene["runtime"])
         self.assertGreaterEqual(scene["run_tokens"], 52)
 
+    def test_follow_keeps_full_run_across_long_tool_gap(self):
+        follow = self.kiosk.SceneFollow()
+        think = self.kiosk.scene_from_state(
+            {
+                "gpu_mode": "llm",
+                "kind": "code",
+                "busy": True,
+                "stage": "decode",
+                "tokens": 40,
+                "run_tokens": 40,
+                "steps": 1,
+                "run_elapsed_s": 20,
+                "run_open": True,
+                "elapsed_s": 20,
+            },
+            True,
+        )
+        now = 10.0
+        scene = follow.tick(think, 0.04, now)
+        while scene["phase"] != "thinking":
+            now += 0.04
+            scene = follow.tick(think, 0.04, now)
+            self.assertLess(now, 20.0)
+        idle = self.kiosk.scene_from_state(
+            {
+                "gpu_mode": "llm",
+                "busy": False,
+                "profile": "qwen",
+                "steps": 1,
+                "run_tokens": 40,
+                "run_elapsed_s": 40,
+                "run_open": True,
+            },
+            True,
+        )
+        for _step in range(500):
+            now += 0.04
+            scene = follow.tick(idle, 0.04, now)
+        think2 = self.kiosk.scene_from_state(
+            {
+                "gpu_mode": "llm",
+                "kind": "code",
+                "busy": True,
+                "stage": "decode",
+                "tokens": 12,
+                "run_tokens": 52,
+                "steps": 2,
+                "run_elapsed_s": 43,
+                "step_elapsed_s": 2,
+                "avg_tok_s": 1.2,
+                "run_open": True,
+                "elapsed_s": 2,
+            },
+            True,
+        )
+        for _step in range(80):
+            now += 0.04
+            scene = follow.tick(think2, 0.04, now)
+        self.assertEqual(scene["phase"], "thinking")
+        self.assertGreaterEqual(scene["runtime_s"], 40.0)
+        self.assertIn("2 steps", scene["runtime"])
+        self.assertGreaterEqual(scene["run_tokens"], 52)
+        self.assertGreaterEqual(scene["avg_tok_s"], 1.0)
+
     def test_follow_snaps_to_down_when_api_drops(self):
         follow = self.kiosk.SceneFollow()
         hot = self.kiosk.scene_from_state(
@@ -2695,7 +2772,7 @@ class SaverKioskSceneTests(unittest.TestCase):
             scene = follow.tick(hot, 0.04, now)
         self.assertEqual(scene["phase"], "thinking")
         self.assertGreater(scene["runtime_s"], 0.4)
-        self.assertRegex(scene["runtime"], r"^\d+:\d{2}$")
+        self.assertRegex(scene["runtime"], r"^\d+:\d{2}")
 
     def test_fmt_runtime(self):
         self.assertEqual(self.kiosk._fmt_runtime(0), "0:00")
@@ -2918,7 +2995,13 @@ class LiveDecodeTests(unittest.TestCase):
         live_decode.note_prefill("a")
         self.assertEqual(live_decode.snapshot()["stage"], "prefill")
         live_decode.note_decode("a", 7)
-        self.assertEqual(live_decode.snapshot(), {"busy": True, "tokens": 7, "run_tokens": 7, "stage": "decode"})
+        snap = live_decode.snapshot()
+        self.assertEqual(snap["busy"], True)
+        self.assertEqual(snap["tokens"], 7)
+        self.assertEqual(snap["run_tokens"], 7)
+        self.assertEqual(snap["stage"], "decode")
+        self.assertEqual(snap["steps"], 1)
+        self.assertTrue(snap["run_open"])
         live_decode.clear("b")
         self.assertEqual(live_decode.snapshot()["tokens"], 7)
         live_decode.clear("a")
@@ -2936,6 +3019,70 @@ class LiveDecodeTests(unittest.TestCase):
         live_decode.note_decode("b", 15)
         self.assertEqual(live_decode.snapshot()["tokens"], 15)
         self.assertEqual(live_decode.snapshot()["run_tokens"], 55)
+        self.assertEqual(live_decode.snapshot()["steps"], 2)
+        live_decode.reset_for_tests()
+
+    def test_tool_followup_keeps_run_across_long_gap(self):
+        live_decode.reset_for_tests()
+        live_decode.note_chat_turn({"messages": [{"role": "user", "content": "fix it"}]})
+        live_decode.note_prefill("a")
+        live_decode.note_decode("a", 40)
+        live_decode.clear("a")
+        started = live_decode.snapshot()["run_elapsed_s"]
+        live_decode._last_active = time.monotonic() - 30.0
+        live_decode.note_chat_turn(
+            {
+                "messages": [
+                    {"role": "user", "content": "fix it"},
+                    {"role": "assistant", "content": "", "tool_calls": [{"id": "1"}]},
+                    {"role": "tool", "content": "ok"},
+                ]
+            }
+        )
+        live_decode.note_prefill("b")
+        snap = live_decode.snapshot()
+        self.assertEqual(snap["tokens"], 0)
+        self.assertEqual(snap["run_tokens"], 40)
+        self.assertEqual(snap["steps"], 2)
+        self.assertTrue(snap["run_open"])
+        self.assertGreaterEqual(snap["run_elapsed_s"], started)
+        live_decode.note_decode("b", 15)
+        self.assertEqual(live_decode.snapshot()["run_tokens"], 55)
+        live_decode.reset_for_tests()
+
+    def test_new_user_turn_starts_a_fresh_run(self):
+        live_decode.reset_for_tests()
+        live_decode.note_chat_turn({"messages": [{"role": "user", "content": "one"}]})
+        live_decode.note_prefill("a")
+        live_decode.note_decode("a", 12)
+        live_decode.clear("a")
+        live_decode.note_chat_turn({"messages": [{"role": "user", "content": "two"}]})
+        live_decode.note_prefill("b")
+        snap = live_decode.snapshot()
+        self.assertEqual(snap["run_tokens"], 0)
+        self.assertEqual(snap["steps"], 1)
+        live_decode.reset_for_tests()
+
+    def test_classify_side_generate_does_not_reset_run(self):
+        live_decode.reset_for_tests()
+        live_decode.note_chat_turn({"messages": [{"role": "user", "content": "build"}]})
+        live_decode.note_prefill("a")
+        live_decode.note_decode("a", 9)
+        live_decode.clear("a")
+        live_decode.note_chat_turn(
+            {
+                "json_schema": {"type": "object"},
+                "messages": [
+                    {"role": "system", "content": "plan"},
+                    {"role": "user", "content": "build"},
+                ],
+            }
+        )
+        live_decode.note_prefill("classify")
+        live_decode.clear("classify")
+        snap = live_decode.snapshot()
+        self.assertEqual(snap["run_tokens"], 9)
+        self.assertEqual(snap["steps"], 1)
         live_decode.reset_for_tests()
 
     def test_generate_post_paths(self):

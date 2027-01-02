@@ -120,6 +120,17 @@ async def handle_chat_completion(
             return refused
 
         payload = data.model_dump(mode="json", exclude_none=True)
+        try:
+            from common.live_decode import arm_chat_turn
+            from common.phrase_switch import gpu_is_llama
+
+            arm_chat_turn(
+                data,
+                f"edge:{id(request)}",
+                prefill=not gpu_is_llama(),
+            )
+        except Exception:
+            pass
         result = await proxy_mod.forward_llm_chat(
             payload, request=request, forward_fn=proxy_fn
         )
